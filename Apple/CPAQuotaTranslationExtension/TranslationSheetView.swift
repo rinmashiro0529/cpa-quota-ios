@@ -10,7 +10,8 @@ import UIKit
 
 @available(iOS 18.4, *)
 struct TranslationSheetView: View {
-    let context: any TranslationUIProviderContext
+    let contextBox: TranslationContextBox
+    private var context: any TranslationUIProviderContext { contextBox.context }
     @State private var controller = TranslationSessionController()
     @State private var copiedRecently = false
     @State private var copyResetTask: Task<Void, Never>?
