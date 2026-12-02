@@ -208,7 +208,8 @@ struct ChatSettingsView: View {
                             },
                             set: { updated in
                                 let trimmed = updated.trimmingCharacters(in: .whitespacesAndNewlines)
-                                chat.settings.translationDefaultInstruction = trimmed.isEmpty ? nil : trimmed
+                                chat.settings.translationDefaultInstruction =
+                                    trimmed.isEmpty || trimmed == TranslationPromptBuilder.defaultBaseInstruction ? nil : trimmed
                             }
                         ),
                         footer: "未在弹窗中附加 //指令 时使用此基础要求；若用户在原文末尾输入如「hello //翻译到日语」，将优先执行 // 后的自定义要求。"

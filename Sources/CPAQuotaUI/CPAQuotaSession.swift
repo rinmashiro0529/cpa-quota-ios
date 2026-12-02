@@ -450,9 +450,11 @@ public final class CPAQuotaSession {
         let chatWorkspace = self.chatWorkspace
         // An unremembered connection keeps its chat client key in memory only.
         chatBindingTask = Task {
+            async let workspaceLoad: Void = chatWorkspace.loadIfNeeded()
             await chatWorkspace.bind(server: boundServer, persistsKey: target.remembered) { [weak self] in
                 await self?.makeAPIKeyDiscovery(for: boundServer)
             }
+            await workspaceLoad
         }
     }
     public private(set) var store: CPAQuotaStore?
@@ -563,9 +565,15 @@ public final class CPAQuotaSession {
     }
 
     public func synchronizeTranslationConfiguration() {
-        guard chatWorkspace.settings.isSystemTranslationEnabled,
-              chatWorkspace.persistsKey,
+        guard chatWorkspace.persistsKey,
               case .ready = chatWorkspace.credentialState,
+              chatWorkspace.server != nil,
+              !chatWorkspace.settingsLoadFailed else {
+            try? translationConfigStore.clear()
+            return
+        }
+        guard chatWorkspace.isLoaded else { return }
+        guard chatWorkspace.settings.isSystemTranslationEnabled,
               let server = chatWorkspace.server,
               let model = chatWorkspace.resolvedTranslationModel,
               let config = try? TranslationSharedConfiguration(

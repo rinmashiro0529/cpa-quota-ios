@@ -86,8 +86,9 @@ public final class TranslationSessionController {
         configuration = config
 
         do {
-            guard let stored = try await secrets.loadSecret(account: config.apiKeyAccount),
-                  let key = TranslationClientKeyDecoder.decode(stored) else {
+            let stored = try await secrets.loadSecret(account: config.apiKeyAccount)
+            guard !Task.isCancelled else { return }
+            guard let stored, let key = TranslationClientKeyDecoder.decode(stored) else {
                 activeAPIKey = nil
                 phase = .unconfigured(.missingAPIKey)
                 return
@@ -112,6 +113,10 @@ public final class TranslationSessionController {
         if isStreaming {
             cancelActiveStream(markStopped: true)
         }
+    }
+
+    public func endEditing() {
+        isEditingInput = false
     }
 
     /// Cancels the in-flight stream cleanly without clearing partial output.

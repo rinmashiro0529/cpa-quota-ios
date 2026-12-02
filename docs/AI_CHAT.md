@@ -14,6 +14,14 @@ AI 对话使用 **CPA 客户端 API Key**，与用于额度查询的 **CPA 管�
    - 客户端 API Key 与第三方搜索 API Key 保存在设备 Keychain 的 `CPAQuotaKit.ChatCredentials` 服务下（`WhenUnlockedThisDeviceOnly`，不启用 iCloud 同步，不与管理密钥共享存储服务名）。
    - 客户端 API Key 按 CPA 服务标识隔离（账号名 `client-api-key|<server.identifier>`）；第三方搜索 API Key 全局共用（账号名 `search-key|<provider>`），不随 CPA 连接切换而隔离。
 
+## 系统翻译扩展（iOS / iPadOS 18.4+）
+
+在支持 `TranslationUIProvider` 的设备上，应用可注册系统翻译扩展；系统提供「默认翻译 App」入口时，可选择 CPA Quota 处理选中文本。实际入口与可用性以当前系统为准。
+
+- **共享数据边界**：主应用只把系统翻译所需的非秘密配置写入共享 App Group（CPA 服务端点、翻译模型、默认翻译要求、主题与更新时间）；Keychain 共享访问组严格限于账号名以 `client-api-key|` 开头的 CPA 客户端 API Key。CPA 管理密钥与第三方搜索 API Key 不进入共享访问组，仍仅保留在主应用私有 Keychain 范围。
+- **失败关闭与清理**：关闭「系统翻译共享」、连接选择不记住、凭据或模型状态不满足共享条件时，主应用会清除 App Group 中的翻译配置，扩展读取不到有效配置时停止并显示未配置状态；选择不记住或忘记连接时，对应 CPA 客户端 API Key 也会按现有凭据清除流程移除。
+- **内联自定义要求**：在翻译输入末尾添加空白后的 `//自定义要求` 可覆盖本次翻译要求，例如 `hello //翻译到日语`；解析取最后一个位于开头或空白后的 `//`，URL 中的 `https://` 不会被当作指令分隔符。
+
 ## 模型目录、推理路由与思考等级
 
 - **模型目录**：通过 `GET /v1/models` 读取当前 CPA 暴露的模型列表；新对话可在「对话设置」中选择「沿用上次选择」或「固定指定模型」。

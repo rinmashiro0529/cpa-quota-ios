@@ -47,4 +47,107 @@ struct TranslationSharedConfigTests {
         let rawDecoded = try #require(TranslationClientKeyDecoder.decode("sk-raw-1234"))
         #expect(rawDecoded.hint.hasSuffix("1234"))
     }
+
+    @Test func validatesAppIdentifierPrefix() {
+        #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: "  TEAM12345. \n") == "TEAM12345.")
+        #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: "TEAM12345") == nil)
+        #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: "$(AppIdentifierPrefix)") == nil)
+        #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: "") == nil)
+        #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: nil) == nil)
+    }
+
+    @Test func resolvesSharedGroupAndPrivateGroupOnlyForMainAppBundle() {
+        let prefix = "TEAM12345."
+        let expectedShared = "TEAM12345.icu.nahida.cpaquota.shared"
+        let expectedPrivate = "TEAM12345.icu.nahida.cpaquota"
+        #expect(CPAQuotaSharedStorage.resolvedKeychainAccessGroup(rawPrefix: prefix) == expectedShared)
+        #expect(CPAQuotaSharedStorage.resolvedKeychainAccessGroup(rawPrefix: nil) == nil)
+        #expect(
+            CPAQuotaSharedStorage.resolvedPrivateKeychainAccessGroup(
+                rawPrefix: prefix,
+                bundleIdentifier: CPAQuotaSharedStorage.mainAppBundleIdentifier
+            ) == expectedPrivate
+        )
+        #expect(
+            CPAQuotaSharedStorage.resolvedPrivateKeychainAccessGroup(
+                rawPrefix: prefix,
+                bundleIdentifier: "icu.nahida.cpaquota.translation"
+            ) == nil
+        )
+        #expect(
+            CPAQuotaSharedStorage.resolvedPrivateKeychainAccessGroup(
+                rawPrefix: nil,
+                bundleIdentifier: CPAQuotaSharedStorage.mainAppBundleIdentifier
+            ) == nil
+        )
+    }
+
+    @Test func routesClientAPIKeysToSharedGroupWithMainAppLegacyMigration() {
+        let sharedGroup = "TEAM12345.icu.nahida.cpaquota.shared"
+        let privateGroup = "TEAM12345.icu.nahida.cpaquota"
+        let plan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "client-api-key|server-1",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: privateGroup,
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
+        #expect(plan.primaryGroup == sharedGroup)
+        #expect(plan.legacyMigrationGroup == privateGroup)
+    }
+
+    @Test func routesExtensionClientAPIKeysWithoutPrivateLegacyGroup() {
+        let sharedGroup = "TEAM12345.icu.nahida.cpaquota.shared"
+        let plan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "client-api-key|server-1",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: nil,
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
+        #expect(plan.primaryGroup == sharedGroup)
+        #expect(plan.legacyMigrationGroup == nil)
+    }
+
+    @Test func keepsSearchKeysOutOfSharedGroup() {
+        let sharedGroup = "TEAM12345.icu.nahida.cpaquota.shared"
+        let privateGroup = "TEAM12345.icu.nahida.cpaquota"
+        let mainAppPlan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "search-key|tavily",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: privateGroup,
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
+        #expect(mainAppPlan.primaryGroup == privateGroup)
+        #expect(mainAppPlan.legacyMigrationGroup == nil)
+
+        let unsignedPlan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "search-key|tavily",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: nil,
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
+        #expect(unsignedPlan.primaryGroup == nil)
+        #expect(unsignedPlan.legacyMigrationGroup == nil)
+    }
+
+    @Test func routesAllAccountsToSharedGroupWhenNoPrefixIsConfigured() {
+        let sharedGroup = "TEAM12345.icu.nahida.cpaquota.shared"
+        let privateGroup = "TEAM12345.icu.nahida.cpaquota"
+        let plan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "search-key|tavily",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: privateGroup,
+            sharedAccountPrefix: nil
+        )
+        #expect(plan.primaryGroup == sharedGroup)
+        #expect(plan.legacyMigrationGroup == privateGroup)
+
+        let sameGroupPlan = CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: "client-api-key|server-1",
+            accessGroup: sharedGroup,
+            legacyAccessGroup: sharedGroup,
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
+        #expect(sameGroupPlan.primaryGroup == sharedGroup)
+        #expect(sameGroupPlan.legacyMigrationGroup == nil)
+    }
 }

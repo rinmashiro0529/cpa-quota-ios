@@ -120,7 +120,7 @@ public struct SharedTranslationConfigurationStore: TranslationSharedConfiguratio
             throw TranslationSharedConfigError.sharedContainerUnavailable
         }
         let encoder = JSONEncoder()
-        encoder.dateDecodingStrategy = .millisecondsSince1970
+        encoder.dateEncodingStrategy = .millisecondsSince1970
         let data = try encoder.encode(configuration)
         guard data.count <= TranslationSharedConfiguration.maximumEncodedBytes else {
             throw TranslationSharedConfigError.invalidConfiguration

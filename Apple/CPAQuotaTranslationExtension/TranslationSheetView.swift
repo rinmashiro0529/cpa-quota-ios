@@ -13,6 +13,7 @@ struct TranslationSheetView: View {
     let context: any TranslationUIProviderContext
     @State private var controller = TranslationSessionController()
     @State private var copiedRecently = false
+    @State private var copyResetTask: Task<Void, Never>?
     @FocusState private var isSourceFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -50,6 +51,8 @@ struct TranslationSheetView: View {
             if focused {
                 controller.beginEditing()
                 context.expandSheet()
+            } else {
+                controller.endEditing()
             }
         }
     }
@@ -417,8 +420,10 @@ struct TranslationSheetView: View {
         UIPasteboard.general.string = text
         #endif
         copiedRecently = true
-        Task { @MainActor in
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             copiedRecently = false
         }
     }
