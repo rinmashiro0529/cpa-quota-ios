@@ -409,11 +409,23 @@ public struct ChatSettings: Codable, Equatable, Sendable {
     public var searchProvider: ChatSearchProvider?
     public var notifiesOnBackgroundCompletion: Bool
     public var generatesTitles: Bool
+    /// Optional system translation extension preferences (backward-compatible with older settings.json).
+    public var translationEnabled: Bool?
+    public var translationModelID: String?
+    public var translationDefaultInstruction: String?
+
+    public var isSystemTranslationEnabled: Bool {
+        get { translationEnabled ?? true }
+        set { translationEnabled = newValue }
+    }
 
     public init(
         globalInstructions: String = "", isMemoryEnabled: Bool = true, defaultModelID: String? = nil,
         searchProvider: ChatSearchProvider? = nil, notifiesOnBackgroundCompletion: Bool = true,
-        generatesTitles: Bool = true
+        generatesTitles: Bool = true,
+        translationEnabled: Bool? = nil,
+        translationModelID: String? = nil,
+        translationDefaultInstruction: String? = nil
     ) {
         self.globalInstructions = globalInstructions
         self.isMemoryEnabled = isMemoryEnabled
@@ -421,6 +433,9 @@ public struct ChatSettings: Codable, Equatable, Sendable {
         self.searchProvider = searchProvider
         self.notifiesOnBackgroundCompletion = notifiesOnBackgroundCompletion
         self.generatesTitles = generatesTitles
+        self.translationEnabled = translationEnabled
+        self.translationModelID = translationModelID
+        self.translationDefaultInstruction = translationDefaultInstruction
     }
 }
 

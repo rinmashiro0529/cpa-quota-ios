@@ -5,6 +5,7 @@ import Foundation
 public enum CPAQuotaDeepLink: Equatable, Sendable {
     case quotas
     case monitoring(sourceID: String)
+    case chatSettings
 
     public init?(url: URL) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -15,6 +16,9 @@ public enum CPAQuotaDeepLink: Equatable, Sendable {
         case "quotas":
             guard components.queryItems?.isEmpty ?? true else { return nil }
             self = .quotas
+        case "chat-settings":
+            guard components.queryItems?.isEmpty ?? true else { return nil }
+            self = .chatSettings
         case "monitor":
             guard let query = components.queryItems, query.count == 1,
                   query[0].name == "source", let sourceID = query[0].value,
@@ -31,6 +35,8 @@ public enum CPAQuotaDeepLink: Equatable, Sendable {
         switch self {
         case .quotas:
             components.host = "quotas"
+        case .chatSettings:
+            components.host = "chat-settings"
         case .monitoring(let sourceID):
             // Invalid programmer input is a harmless dashboard link; external
             // URLs are still strictly rejected by init(url:).

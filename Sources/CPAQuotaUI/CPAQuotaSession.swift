@@ -3,6 +3,7 @@ import Observation
 import CPAQuotaKit
 import CPAQuotaActivity
 import CPAQuotaChat
+import CPAQuotaTranslation
 #if canImport(Security)
 import Security
 #endif
@@ -477,7 +478,10 @@ public final class CPAQuotaSession {
     public var rememberCredentialsDraft: Bool = true
 
     public var themeMode: CPAThemeMode {
-        didSet { preferences.saveThemeMode(themeMode) }
+        didSet {
+            preferences.saveThemeMode(themeMode)
+            synchronizeTranslationConfiguration()
+        }
     }
 
     public var displayMode: QuotaDisplayMode {
@@ -520,6 +524,7 @@ public final class CPAQuotaSession {
     @ObservationIgnored private var progressRoundID: UInt64 = 0
     @ObservationIgnored private var isProgressRoundActive = false
     @ObservationIgnored private let widgetPublisher: QuotaWidgetPublisher
+    @ObservationIgnored private let translationConfigStore: any TranslationSharedConfigurationStore
     @ObservationIgnored private var applicationRestoreTask: Task<Void, Never>?
     @ObservationIgnored private var didRestoreApplication = false
     @ObservationIgnored private var needsWidgetSnapshotClear = false
@@ -533,7 +538,8 @@ public final class CPAQuotaSession {
         clientFactory: @escaping @Sendable (CPAServer, ManagementKey) -> CPAClient = { server, key in
             CPAClient(server: server, managementKey: key)
         },
-        chatWorkspace: ChatWorkspaceModel? = nil
+        chatWorkspace: ChatWorkspaceModel? = nil,
+        translationConfigStore: any TranslationSharedConfigurationStore = SharedTranslationConfigurationStore()
     ) {
         self.credentialStore = credentialStore
         self.credentialCoordinator = CredentialStoreCoordinator(store: credentialStore)
@@ -541,6 +547,7 @@ public final class CPAQuotaSession {
         self.monitoringCoordinator = monitoringCoordinator ?? MonitoringWorkspaceCoordinator()
         self.chatWorkspace = chatWorkspace ?? ChatWorkspaceModel()
         self.widgetPublisher = QuotaWidgetPublisher(store: widgetSnapshotWriter ?? widgetSnapshotStore, preferences: preferences)
+        self.translationConfigStore = translationConfigStore
         self.clientFactory = clientFactory
         self.themeMode = preferences.loadThemeMode()
         self.displayMode = preferences.loadDisplayMode()
@@ -550,6 +557,29 @@ public final class CPAQuotaSession {
             self.savedServer = try? CPAServer(baseURL: savedIdentifier)
             self.serverAddressDraft = savedIdentifier
         }
+        self.chatWorkspace.onTranslationSyncNeeded = { [weak self] in
+            self?.synchronizeTranslationConfiguration()
+        }
+    }
+
+    public func synchronizeTranslationConfiguration() {
+        guard chatWorkspace.settings.isSystemTranslationEnabled,
+              chatWorkspace.persistsKey,
+              case .ready = chatWorkspace.credentialState,
+              let server = chatWorkspace.server,
+              let model = chatWorkspace.resolvedTranslationModel,
+              let config = try? TranslationSharedConfiguration(
+                server: server,
+                modelID: model.id,
+                modelOwnedBy: model.ownedBy,
+                defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
+                    ?? TranslationPromptBuilder.defaultBaseInstruction,
+                themeMode: themeMode
+              ) else {
+            try? translationConfigStore.clear()
+            return
+        }
+        try? translationConfigStore.write(config)
     }
 
     private func updateSavedServer(_ server: CPAServer?) {
@@ -589,6 +619,7 @@ public final class CPAQuotaSession {
         didRestoreApplication = true
         applicationRestoreTask = nil
         synchronizeQuotaWidgetSnapshot()
+        synchronizeTranslationConfiguration()
     }
 
     public func applicationDidBecomeActive() async {
@@ -605,6 +636,7 @@ public final class CPAQuotaSession {
         }
         await monitoringCoordinator.applicationDidBecomeActive()
         synchronizeQuotaWidgetSnapshot()
+        synchronizeTranslationConfiguration()
     }
 
     private func synchronizeQuotaWidgetSnapshot(reportClearFailure: Bool = false) {
@@ -1163,7 +1195,10 @@ public final class CPAQuotaSession {
     }
 
     public func forgetCurrentConnection() async {
-        defer { synchronizeQuotaWidgetSnapshot() }
+        defer {
+            synchronizeQuotaWidgetSnapshot()
+            synchronizeTranslationConfiguration()
+        }
         // Invalidate in-flight work before touching storage so a late write cannot publish state.
         operationGeneration &+= 1
         let generation = operationGeneration

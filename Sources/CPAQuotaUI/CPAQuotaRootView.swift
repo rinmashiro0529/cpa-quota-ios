@@ -93,6 +93,10 @@ public struct CPAQuotaRootView: View {
             case .quotas:
                 session.activeTab = .quotas
                 paths[.quotas] = NavigationPath()
+            case .chatSettings:
+                session.activeTab = .chat
+                paths[.chat] = NavigationPath()
+                session.chatWorkspace.isRequestingSettings = true
             case .monitoring:
                 // The external URL contract is unchanged; monitoring now lives under connection management.
                 session.activeTab = .connection

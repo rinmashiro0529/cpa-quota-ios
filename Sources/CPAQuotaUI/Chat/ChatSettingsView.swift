@@ -2,11 +2,12 @@
 import SwiftUI
 import CPAQuotaKit
 import CPAQuotaChat
+import CPAQuotaTranslation
 #if os(iOS)
 import UIKit
 #endif
 
-/// Workspace-wide chat settings: credential, default model, rules, memory, skills, search and notifications.
+/// Workspace-wide chat settings: credential, default model, system translation, rules, memory, skills, search and notifications.
 struct ChatSettingsView: View {
     @Bindable var chat: ChatWorkspaceModel
     @Environment(\.dismiss) private var dismiss
@@ -26,6 +27,9 @@ struct ChatSettingsView: View {
         Form {
             credentialSection(palette)
             modelSection(palette)
+            if #available(iOS 18.4, *) {
+                systemTranslationSection(palette)
+            }
 
             Section {
                 if chat.settingsLoadFailed {
@@ -172,6 +176,65 @@ struct ChatSettingsView: View {
             manualKeyDraft = ""
             manualKeyRejected = false
         }
+    }
+
+    // MARK: System Translation
+
+    @available(iOS 18.4, *)
+    private func systemTranslationSection(_ palette: BrandPalette) -> some View {
+        Section {
+            Toggle("启用系统翻译共享", isOn: $chat.settings.isSystemTranslationEnabled)
+
+            if chat.settings.isSystemTranslationEnabled {
+                Picker("翻译模型", selection: $chat.settings.translationModelID) {
+                    Text("跟随 AI 对话默认模型").tag(String?.none)
+                    ForEach(chat.models) { model in
+                        Text(model.id).tag(Optional(model.id))
+                    }
+                }
+                #if os(iOS)
+                .pickerStyle(.navigationLink)
+                #else
+                .pickerStyle(.menu)
+                #endif
+
+                NavigationLink {
+                    ChatTextEditorView(
+                        title: "默认翻译要求",
+                        text: Binding(
+                            get: {
+                                let value = chat.settings.translationDefaultInstruction ?? ""
+                                return value.isEmpty ? TranslationPromptBuilder.defaultBaseInstruction : value
+                            },
+                            set: { updated in
+                                let trimmed = updated.trimmingCharacters(in: .whitespacesAndNewlines)
+                                chat.settings.translationDefaultInstruction = trimmed.isEmpty ? nil : trimmed
+                            }
+                        ),
+                        footer: "未在弹窗中附加 //指令 时使用此基础要求；若用户在原文末尾输入如「hello //翻译到日语」，将优先执行 // 后的自定义要求。"
+                    )
+                } label: {
+                    LabeledContent(
+                        "默认翻译要求",
+                        value: (chat.settings.translationDefaultInstruction?.isEmpty == false) ? "已自定义" : "默认"
+                    )
+                }
+
+                #if os(iOS)
+                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                    Link(destination: settingsURL) {
+                        Label("前往系统设置切换默认翻译 App", systemImage: "globe")
+                            .frame(minHeight: 44)
+                    }
+                }
+                #endif
+            }
+        } header: {
+            Text("系统翻译（iOS 18.4+）")
+        } footer: {
+            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥）。在系统「设置 › App › 翻译 › 默认翻译 App」选择 CPA Quota 后，选中文本点“翻译”即可直接呼出，并支持点击原文打断编辑或追加 //自定义要求。")
+        }
+        .listRowBackground(palette.contentSurface)
     }
 
     // MARK: Credential
