@@ -56,6 +56,34 @@ struct TranslationSharedConfigTests {
         #expect(CPAQuotaSharedStorage.resolvedAppIdentifierPrefix(rawValue: nil) == nil)
     }
 
+    @Test func extractsAppIdentifierPrefixFromKeychainAccessGroup() {
+        #expect(
+            CPAQuotaSharedStorage.extractAppIdentifierPrefix(
+                fromAccessGroup: "TEAM000001.icu.nahida.cpaquota"
+            ) == "TEAM000001."
+        )
+        #expect(
+            CPAQuotaSharedStorage.extractAppIdentifierPrefix(
+                fromAccessGroup: "TEAM000001.icu.nahida.cpaquota.shared"
+            ) == "TEAM000001."
+        )
+
+        for rejected in [
+            "apple",
+            "com.apple.token",
+            "com.apple.token.foo",
+            "$(AppIdentifierPrefix)icu.nahida.cpaquota",
+            "nodot",
+            ".leadingdot",
+            "trailingdot.",
+            "bad-char.icu.test"
+        ] {
+            #expect(CPAQuotaSharedStorage.extractAppIdentifierPrefix(fromAccessGroup: rejected) == nil)
+        }
+        #expect(CPAQuotaSharedStorage.extractAppIdentifierPrefix(fromAccessGroup: nil) == nil)
+        #expect(CPAQuotaSharedStorage.extractAppIdentifierPrefix(fromAccessGroup: "") == nil)
+    }
+
     @Test func resolvesSharedGroupAndPrivateGroupOnlyForMainAppBundle() {
         let prefix = "TEAM12345."
         let expectedShared = "TEAM12345.icu.nahida.cpaquota.shared"

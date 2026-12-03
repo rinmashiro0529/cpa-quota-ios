@@ -36,12 +36,126 @@ public enum CPAQuotaSharedStorage {
         return prefix
     }
 
+    /// Extracts a validated App Identifier Prefix (`TeamID.`) from a Keychain
+    /// access group such as `TEAM12345.icu.nahida.cpaquota.shared`.
+    public static func extractAppIdentifierPrefix(fromAccessGroup accessGroup: String?) -> String? {
+        guard let accessGroup else { return nil }
+        let group = accessGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !group.isEmpty, !group.contains("$(") else { return nil }
+
+        let lowercaseGroup = group.lowercased()
+        guard lowercaseGroup != "apple",
+              lowercaseGroup != "com.apple.token",
+              !lowercaseGroup.hasPrefix("com.apple.token.") else {
+            return nil
+        }
+        guard let separator = group.firstIndex(of: ".") else { return nil }
+        let teamPrefix = group[..<separator]
+        let suffixStart = group.index(after: separator)
+        let suffix = group[suffixStart...]
+        guard !teamPrefix.isEmpty, !suffix.isEmpty else { return nil }
+        guard teamPrefix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        guard String(teamPrefix).lowercased() != "apple" else { return nil }
+        return String(teamPrefix) + "."
+    }
+
+#if canImport(Security)
+    private final class RuntimeProbeCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedPrefix: String?
+
+        func load() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedPrefix
+        }
+
+        func store(_ prefix: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            cachedPrefix = prefix
+        }
+    }
+
+    private static let runtimeProbeCache = RuntimeProbeCache()
+    private static let runtimeProbeService = "CPAQuotaKit.KeychainPrefixProbe"
+    private static let runtimeProbeAccount = "prefix-probe"
+
+    /// Probes the bundle's default Keychain access group. The probe item is
+    /// always deleted; only successful non-nil prefixes are cached.
+    private static func probeRuntimeAppIdentifierPrefix() -> String? {
+        if let cachedPrefix = runtimeProbeCache.load() {
+            return cachedPrefix
+        }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: runtimeProbeService,
+            kSecAttrAccount as String: runtimeProbeAccount,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: runtimeProbeService,
+            kSecAttrAccount as String: runtimeProbeAccount
+        ]
+        defer { _ = SecItemDelete(deleteQuery as CFDictionary) }
+
+        var item: CFTypeRef?
+        var status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            let addAttributes: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: runtimeProbeService,
+                kSecAttrAccount as String: runtimeProbeAccount,
+                kSecValueData as String: Data([0x01]),
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            ]
+            let addStatus = SecItemAdd(addAttributes as CFDictionary, nil)
+            guard addStatus == errSecSuccess || addStatus == errSecDuplicateItem else {
+                return nil
+            }
+            item = nil
+            status = SecItemCopyMatching(query as CFDictionary, &item)
+        }
+
+        guard status == errSecSuccess,
+              let attributes = item as? [String: Any],
+              let accessGroup = attributes[kSecAttrAccessGroup as String] as? String,
+              let prefix = extractAppIdentifierPrefix(fromAccessGroup: accessGroup) else {
+            return nil
+        }
+        runtimeProbeCache.store(prefix)
+        return prefix
+    }
+#endif
+
+    /// Runtime fallback for unsigned-build-then-resigned IPAs whose Info.plist
+    /// still contains the unexpanded `$(AppIdentifierPrefix)` variable.
+    private static func runtimeFallbackAppIdentifierPrefix(bundle: Bundle) -> String? {
+        guard bundle == .main else { return nil }
+#if canImport(Security)
+        return probeRuntimeAppIdentifierPrefix()
+#else
+        return nil
+#endif
+    }
+
     /// Resolves `<TeamID>.icu.nahida.cpaquota.shared` when the bundle was signed
     /// with an App Identifier Prefix. Returns `nil` in unsigned CI/test builds.
     public static func resolvedKeychainAccessGroup(bundle: Bundle = .main) -> String? {
-        resolvedKeychainAccessGroup(
-            rawPrefix: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String
+        let infoPrefix = resolvedAppIdentifierPrefix(
+            rawValue: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String
         )
+        return resolvedKeychainAccessGroup(
+            rawPrefix: infoPrefix ?? runtimeFallbackAppIdentifierPrefix(bundle: bundle)
+        )
+    }
+
+    /// Whether this process can resolve the shared client-key Keychain group.
+    public static func hasResolvedSharedKeychainGroup(bundle: Bundle = .main) -> Bool {
+        resolvedKeychainAccessGroup(bundle: bundle) != nil
     }
 
     /// Testable overload for shared group resolution.
@@ -55,8 +169,11 @@ public enum CPAQuotaSharedStorage {
     /// Resolves the main app's private default Keychain access group. Extension
     /// bundles deliberately receive `nil` so they cannot target private items.
     public static func resolvedPrivateKeychainAccessGroup(bundle: Bundle = .main) -> String? {
-        resolvedPrivateKeychainAccessGroup(
-            rawPrefix: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String,
+        let infoPrefix = resolvedAppIdentifierPrefix(
+            rawValue: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String
+        )
+        return resolvedPrivateKeychainAccessGroup(
+            rawPrefix: infoPrefix ?? runtimeFallbackAppIdentifierPrefix(bundle: bundle),
             bundleIdentifier: bundle.bundleIdentifier
         )
     }

@@ -1,8 +1,9 @@
 import Foundation
 
-/// Parsed result of user input in the translation sheet.
+/// Parsed result of legacy manually composed translation input.
 /// Supports inline `//directive` suffix syntax (e.g. `hello //翻译到日语`)
 /// while ignoring `//` inside URLs such as `https://example.com`.
+/// Raw system-selected text must not be routed through this parser.
 public struct ParsedTranslationInput: Equatable, Sendable {
     public let sourceText: String
     public let customDirective: String?

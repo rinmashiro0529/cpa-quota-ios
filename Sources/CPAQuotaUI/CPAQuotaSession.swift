@@ -418,6 +418,43 @@ public final class CPAQuotaSession {
         case connected(server: CPAServer, isRememberedInKeychain: Bool)
     }
 
+    public struct SystemTranslationReadiness: Equatable, Sendable {
+        public let isEnabled: Bool
+        public let isConnectionRemembered: Bool
+        public let isAPIKeyReady: Bool
+        public let isModelReady: Bool
+        public let effectiveModelID: String?
+        public let isCustomModelFallbackActive: Bool
+        public let syncedAt: Date?
+        public let isSyncedForCurrentServer: Bool
+        public let isReady: Bool
+        public let blockingReason: String?
+
+        public init(
+            isEnabled: Bool,
+            isConnectionRemembered: Bool,
+            isAPIKeyReady: Bool,
+            isModelReady: Bool,
+            effectiveModelID: String?,
+            isCustomModelFallbackActive: Bool,
+            syncedAt: Date?,
+            isSyncedForCurrentServer: Bool,
+            isReady: Bool,
+            blockingReason: String?
+        ) {
+            self.isEnabled = isEnabled
+            self.isConnectionRemembered = isConnectionRemembered
+            self.isAPIKeyReady = isAPIKeyReady
+            self.isModelReady = isModelReady
+            self.effectiveModelID = effectiveModelID
+            self.isCustomModelFallbackActive = isCustomModelFallbackActive
+            self.syncedAt = syncedAt
+            self.isSyncedForCurrentServer = isSyncedForCurrentServer
+            self.isReady = isReady
+            self.blockingReason = blockingReason
+        }
+    }
+
     @ObservationIgnored private var chatBindingTask: Task<Void, Never>?
     @ObservationIgnored private var boundChatTarget: (server: CPAServer, remembered: Bool)?
 
@@ -564,26 +601,124 @@ public final class CPAQuotaSession {
         }
     }
 
+    public var sharedTranslationConfigStore: any TranslationSharedConfigurationStore {
+        translationConfigStore
+    }
+
+    public var systemTranslationReadiness: SystemTranslationReadiness {
+        let syncedConfig = translationConfigStore.read()
+        let serverIdentifier = chatWorkspace.server?.identifier
+        let isSyncedForCurrentServer = syncedConfig != nil
+            && serverIdentifier != nil
+            && syncedConfig?.server.identifier == serverIdentifier
+        let isEnabled = chatWorkspace.settings.isSystemTranslationEnabled
+        let isConnectionRemembered = chatWorkspace.persistsKey && chatWorkspace.server != nil
+        let isAPIKeyReady: Bool
+        if case .ready = chatWorkspace.credentialState {
+            isAPIKeyReady = true
+        } else {
+            isAPIKeyReady = false
+        }
+        let isModelReady = chatWorkspace.resolvedTranslationModel != nil || isSyncedForCurrentServer
+        let effectiveModelID = chatWorkspace.resolvedTranslationModel?.id
+            ?? (isSyncedForCurrentServer ? syncedConfig?.modelID : nil)
+        let isCustomModelFallbackActive = chatWorkspace.isCustomTranslationModelUnavailable
+        let syncedAt = isSyncedForCurrentServer ? syncedConfig?.updatedAt : nil
+        let isReady = chatWorkspace.isLoaded
+            && !chatWorkspace.settingsLoadFailed
+            && isEnabled
+            && isConnectionRemembered
+            && isAPIKeyReady
+            && isModelReady
+            && isSyncedForCurrentServer
+
+        let blockingReason: String?
+        if !chatWorkspace.isLoaded {
+            blockingReason = "正在读取对话设置。"
+        } else if chatWorkspace.settingsLoadFailed {
+            blockingReason = "对话设置读取失败，无法确认翻译偏好。"
+        } else if !isEnabled {
+            blockingReason = "系统翻译共享已关闭。"
+        } else if !isConnectionRemembered {
+            if chatWorkspace.server == nil, currentServer != nil || savedServer != nil {
+                blockingReason = "正在恢复已保存的连接。"
+            } else if chatWorkspace.server != nil, !chatWorkspace.persistsKey {
+                blockingReason = "当前连接未记住，无法共享客户端 API Key。"
+            } else {
+                blockingReason = "尚未连接并记住 CPA 服务。"
+            }
+        } else if !isAPIKeyReady {
+            if case .missingKey = chatWorkspace.credentialState {
+                blockingReason = "尚未选择客户端 API Key。"
+            } else if case .failed = chatWorkspace.credentialState {
+                blockingReason = "客户端 API Key 读取失败。"
+            } else if case .loading = chatWorkspace.credentialState {
+                blockingReason = "正在检查客户端 API Key。"
+            } else {
+                blockingReason = "客户端 API Key 尚未就绪。"
+            }
+        } else if !isModelReady {
+            if chatWorkspace.modelListState == .loading {
+                blockingReason = "正在读取可用模型。"
+            } else if case .failed = chatWorkspace.modelListState {
+                blockingReason = "模型列表读取失败，且没有当前服务器的已同步配置。"
+            } else {
+                blockingReason = "可用翻译模型尚未就绪。"
+            }
+        } else if !isSyncedForCurrentServer {
+            blockingReason = "翻译配置尚未同步到系统扩展。"
+        } else {
+            blockingReason = nil
+        }
+
+        return SystemTranslationReadiness(
+            isEnabled: isEnabled,
+            isConnectionRemembered: isConnectionRemembered,
+            isAPIKeyReady: isAPIKeyReady,
+            isModelReady: isModelReady,
+            effectiveModelID: effectiveModelID,
+            isCustomModelFallbackActive: isCustomModelFallbackActive,
+            syncedAt: syncedAt,
+            isSyncedForCurrentServer: isSyncedForCurrentServer,
+            isReady: isReady,
+            blockingReason: blockingReason
+        )
+    }
+
     public func synchronizeTranslationConfiguration() {
-        guard chatWorkspace.persistsKey,
-              case .ready = chatWorkspace.credentialState,
-              chatWorkspace.server != nil,
-              !chatWorkspace.settingsLoadFailed else {
+        if chatWorkspace.isLoaded && !chatWorkspace.settings.isSystemTranslationEnabled {
             try? translationConfigStore.clear()
             return
         }
-        guard chatWorkspace.isLoaded else { return }
-        guard chatWorkspace.settings.isSystemTranslationEnabled,
-              let server = chatWorkspace.server,
-              let model = chatWorkspace.resolvedTranslationModel,
-              let config = try? TranslationSharedConfiguration(
-                server: server,
-                modelID: model.id,
-                modelOwnedBy: model.ownedBy,
-                defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
-                    ?? TranslationPromptBuilder.defaultBaseInstruction,
-                themeMode: themeMode
-              ) else {
+        guard chatWorkspace.persistsKey else {
+            try? translationConfigStore.clear()
+            return
+        }
+        if currentServer == nil && savedServer == nil {
+            try? translationConfigStore.clear()
+            return
+        }
+        if case .missingKey = chatWorkspace.credentialState {
+            try? translationConfigStore.clear()
+            return
+        }
+        guard chatWorkspace.isLoaded, !chatWorkspace.settingsLoadFailed else { return }
+        guard let server = chatWorkspace.server else { return }
+        guard case .ready = chatWorkspace.credentialState else { return }
+        guard let model = chatWorkspace.resolvedTranslationModel else {
+            guard let existing = translationConfigStore.read(),
+                  existing.server.identifier != server.identifier else { return }
+            try? translationConfigStore.clear()
+            return
+        }
+        guard let config = try? TranslationSharedConfiguration(
+            server: server,
+            modelID: model.id,
+            modelOwnedBy: model.ownedBy,
+            defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
+                ?? TranslationPromptBuilder.defaultBaseInstruction,
+            themeMode: themeMode
+        ) else {
             try? translationConfigStore.clear()
             return
         }

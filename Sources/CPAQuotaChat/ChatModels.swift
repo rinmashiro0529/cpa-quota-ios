@@ -412,11 +412,38 @@ public struct ChatSettings: Codable, Equatable, Sendable {
     /// Optional system translation extension preferences (backward-compatible with older settings.json).
     public var translationEnabled: Bool?
     public var translationModelID: String?
+    public var translationModelIDsByServer: [String: String]?
     public var translationDefaultInstruction: String?
 
     public var isSystemTranslationEnabled: Bool {
         get { translationEnabled ?? true }
         set { translationEnabled = newValue }
+    }
+
+    public func configuredTranslationModelID(for serverIdentifier: String?) -> String? {
+        if let serverIdentifier,
+           let configured = translationModelIDsByServer?[serverIdentifier] {
+            return configured
+        }
+        return translationModelID
+    }
+
+    public mutating func setTranslationModelID(_ modelID: String?, for serverIdentifier: String?) {
+        guard let serverIdentifier else {
+            translationModelID = modelID
+            return
+        }
+        if let modelID {
+            var perServer = translationModelIDsByServer ?? [:]
+            perServer[serverIdentifier] = modelID
+            translationModelIDsByServer = perServer
+        } else {
+            if var perServer = translationModelIDsByServer {
+                perServer.removeValue(forKey: serverIdentifier)
+                translationModelIDsByServer = perServer.isEmpty ? nil : perServer
+            }
+            translationModelID = nil
+        }
     }
 
     public init(
@@ -425,6 +452,7 @@ public struct ChatSettings: Codable, Equatable, Sendable {
         generatesTitles: Bool = true,
         translationEnabled: Bool? = nil,
         translationModelID: String? = nil,
+        translationModelIDsByServer: [String: String]? = nil,
         translationDefaultInstruction: String? = nil
     ) {
         self.globalInstructions = globalInstructions
@@ -435,6 +463,7 @@ public struct ChatSettings: Codable, Equatable, Sendable {
         self.generatesTitles = generatesTitles
         self.translationEnabled = translationEnabled
         self.translationModelID = translationModelID
+        self.translationModelIDsByServer = translationModelIDsByServer
         self.translationDefaultInstruction = translationDefaultInstruction
     }
 }
