@@ -217,7 +217,7 @@ struct TranslationSessionControllerTests {
 
     @Test func loadAndStartTranslatesLeadingDoubleSlashInsteadOfStayingIdle() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
-            .completing("// TODO translated")
+            .completing(["// TODO translated"])
         }
         defer { fixture.cleanup() }
 
