@@ -1460,7 +1460,13 @@ final class CPAQuotaAppUITests: XCTestCase {
             ? ((try? anchor.snapshot()).flatMap { $0.frame.isEmpty ? nil : $0.frame } ?? .null)
             : .null
         let hasAnchor = !before.isNull
-        let preferredX = hasAnchor ? before.minX + 4 : viewport.midX
+        let preferredX: CGFloat
+        if hasAnchor {
+            let leadingGutter = before.minX - viewport.minX
+            preferredX = leadingGutter >= 12 ? viewport.minX + leadingGutter / 2 : before.minX + 4
+        } else {
+            preferredX = viewport.midX
+        }
         let x = min(max(preferredX, viewport.minX + 8), viewport.maxX - 8) - context.containerFrame.minX
         let targetDistance = targetFrame.isEmpty || targetFrame.isNull
             ? nil
