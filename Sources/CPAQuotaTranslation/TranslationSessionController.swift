@@ -30,26 +30,43 @@ public final class TranslationSessionController {
     public private(set) var configuration: TranslationSharedConfiguration?
     public private(set) var isThinkingOnly: Bool = false
     public private(set) var isEditingInput: Bool = false
+    public private(set) var usesManualDirectiveParsing: Bool = false
 
     /// Legacy alias for the source text retained so the first translation
-    /// sheet still compiles. It deliberately does not parse `//`; structured
-    /// custom requirements belong in `customInstruction`.
+    /// sheet still compiles. Parsing of inline `//` directives is enabled only
+    /// for explicit manual input flows; system-selected text remains verbatim.
     public var draftInput: String {
         get { sourceText }
         set { sourceText = newValue }
     }
 
+    /// Effective input used for translation. In manual input mode this is the
+    /// parsed source and directive; otherwise it is the verbatim source text.
     public var parsedInput: ParsedTranslationInput {
-        ParsedTranslationInput(sourceText: sourceText, customDirective: activeDirective)
+        effectiveParsedInput
+    }
+
+    /// Raw parse of the editable draft, exposed so manual input UI can preview
+    /// or validate an inline `//` directive before submitting it.
+    public var parsedEditedDraft: ParsedTranslationInput {
+        TranslationInputParser.parse(sourceText)
     }
 
     public var activeDirective: String? {
-        let trimmed = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        effectiveParsedInput.customDirective
     }
 
     public var hasSendableSource: Bool {
-        !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if usesManualDirectiveParsing {
+            return effectiveParsedInput.hasSendableSource
+        }
+        return !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Sendability for a manually edited draft. Unlike system-selected text,
+    /// a draft containing only `// directive` has no source text to translate.
+    public var hasSendableEditedDraft: Bool {
+        parsedEditedDraft.hasSendableSource
     }
 
     public var isStreaming: Bool {
@@ -87,6 +104,25 @@ public final class TranslationSessionController {
         }?.id
     }
 
+    private var trimmedCustomInstruction: String? {
+        let trimmed = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var effectiveParsedInput: ParsedTranslationInput {
+        if usesManualDirectiveParsing {
+            let parsed = TranslationInputParser.parse(sourceText)
+            return ParsedTranslationInput(
+                sourceText: parsed.sourceText,
+                customDirective: trimmedCustomInstruction ?? parsed.customDirective
+            )
+        }
+        return ParsedTranslationInput(
+            sourceText: sourceText,
+            customDirective: trimmedCustomInstruction
+        )
+    }
+
     private let configStore: any TranslationSharedConfigurationStore
     private let preferencesStore: any TranslationPreferencesStore
     private let secrets: any ChatSecretStore
@@ -94,7 +130,11 @@ public final class TranslationSessionController {
     @ObservationIgnored private var activeAPIKey: CPAClientAPIKey?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var requestGeneration: UInt64 = 0
-    @ObservationIgnored private var editSnapshot: (sourceText: String, customInstruction: String)?
+    @ObservationIgnored private var editSnapshot: (
+        sourceText: String,
+        customInstruction: String,
+        usesManualDirectiveParsing: Bool
+    )?
 
     public init(
         configStore: any TranslationSharedConfigurationStore = SharedTranslationConfigurationStore(),
@@ -109,8 +149,10 @@ public final class TranslationSessionController {
     }
 
     /// Loads preferences, shared configuration, and the Keychain API key, then
-    /// starts streaming the unmodified system-selected text when it is sendable.
-    public func loadAndStart(initialText: String) async {
+    /// starts streaming the input when it is sendable. System-selected text uses
+    /// the default verbatim mode; manual input surfaces can opt into inline
+    /// `//` directive parsing with `allowsInlineDirectives`.
+    public func loadAndStart(initialText: String, allowsInlineDirectives: Bool = false) async {
         cancelActiveStream(markStopped: false)
         if let preferences = preferencesStore.read() {
             sourceLanguage = preferences.source
@@ -119,6 +161,7 @@ public final class TranslationSessionController {
         }
         sourceText = initialText
         customInstruction = ""
+        usesManualDirectiveParsing = allowsInlineDirectives
         editSnapshot = nil
         isEditingInput = false
         isThinkingOnly = false
@@ -157,7 +200,11 @@ public final class TranslationSessionController {
     /// in-flight translation is intentionally allowed to continue.
     public func beginEditing() {
         if editSnapshot == nil {
-            editSnapshot = (sourceText: sourceText, customInstruction: customInstruction)
+            editSnapshot = (
+                sourceText: sourceText,
+                customInstruction: customInstruction,
+                usesManualDirectiveParsing: usesManualDirectiveParsing
+            )
         }
         isEditingInput = true
     }
@@ -166,15 +213,48 @@ public final class TranslationSessionController {
         if let snapshot = editSnapshot {
             sourceText = snapshot.sourceText
             customInstruction = snapshot.customInstruction
+            usesManualDirectiveParsing = snapshot.usesManualDirectiveParsing
         }
         editSnapshot = nil
         isEditingInput = false
     }
 
+    /// Applies an explicit edit-session submission. Inline `//` parsing turns
+    /// on only when the user actually changed the source or instruction, while
+    /// re-applying an untouched system selection preserves verbatim mode.
     public func applyEditsAndTranslate() {
+        let didEditInput: Bool
+        if let snapshot = editSnapshot {
+            didEditInput = sourceText != snapshot.sourceText
+                || customInstruction != snapshot.customInstruction
+        } else {
+            didEditInput = true
+        }
+        usesManualDirectiveParsing = usesManualDirectiveParsing || didEditInput
         editSnapshot = nil
         isEditingInput = false
         submitCurrentTranslation()
+    }
+
+    /// Submits a manually composed draft, such as the in-app translation
+    /// sandbox. Manual drafts always use inline `//` directive parsing.
+    public func submitManualDraft() {
+        usesManualDirectiveParsing = true
+        editSnapshot = nil
+        isEditingInput = false
+        submitCurrentTranslation()
+    }
+
+    /// Clears the active custom requirement. In manual mode this also removes
+    /// a trailing inline `//` directive from the draft before retranslating.
+    public func clearActiveDirectiveAndRetranslate() {
+        customInstruction = ""
+        if usesManualDirectiveParsing {
+            sourceText = TranslationInputParser.parse(sourceText).sourceText
+        }
+        if hasSendableSource {
+            submitCurrentTranslation()
+        }
     }
 
     /// Legacy focus-driven editing hook: closes edit mode while keeping edits.
@@ -225,8 +305,8 @@ public final class TranslationSessionController {
     }
 
     /// Cancels any previous request and starts streaming a fresh translation
-    /// for the structured source text, language selection, style, and optional
-    /// custom instruction. The raw source text is never parsed for `//`.
+    /// for the effective source text, language selection, style, and optional
+    /// custom instruction. Only explicit manual input flows parse inline `//`.
     public func submitCurrentTranslation() {
         guard let configuration else {
             cancelActiveStream(markStopped: false)
@@ -238,8 +318,9 @@ public final class TranslationSessionController {
             phase = .unconfigured(.missingAPIKey)
             return
         }
+        let effectiveInput = effectiveParsedInput
         guard let request = TranslationPromptBuilder.buildRequest(
-            sourceText: sourceText,
+            sourceText: effectiveInput.sourceText,
             source: sourceLanguage,
             target: targetLanguage,
             style: styleMode,

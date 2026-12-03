@@ -267,7 +267,7 @@ struct ChatSettingsView: View {
                                     trimmed.isEmpty || trimmed == TranslationPromptBuilder.defaultBaseInstruction ? nil : trimmed
                             }
                         ),
-                        footer: "当系统翻译小窗使用「自动检测 → 中⇄英智能 · 标准」且未填写附加要求时，将使用此基础规则；若在小窗内切换了具体语言、风格模式或输入了附加要求，将优先遵循小窗选择。"
+                        footer: "当系统翻译小窗使用「自动检测 → 中⇄英智能 · 标准」且未附带额外要求时，将使用此基础规则；若切换了具体语言、风格模式，或在手动编辑/试翻末尾使用 //要求（如 //翻译成日文），将优先遵循当前要求。"
                     )
                 } label: {
                     LabeledContent(
@@ -295,7 +295,7 @@ struct ChatSettingsView: View {
         } header: {
             Text("系统翻译（iOS 18.4+）")
         } footer: {
-            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥，且系统翻译自动关闭推理模式以提速）。前往系统「设置 › App › 默认 App › 翻译」选择 CPA Quota 后，在任意 App 选中文本点「翻译」即可呼出，小窗内支持 22 种语言切换、快捷预设与朗读。")
+            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥，且系统翻译自动关闭推理模式以提速）。前往系统「设置 › App › 默认 App › 翻译」选择 CPA Quota 后，在任意 App 选中文本点「翻译」即可呼出，小窗内支持 22 种语言、风格切换、末尾 //要求 与朗读。")
         }
         .listRowBackground(palette.contentSurface)
     }
@@ -748,18 +748,78 @@ struct ChatTextEditorView: View {
     }
 }
 
+private struct SandboxPillButtonStyle: ButtonStyle {
+    let backgroundColor: Color
+    let foregroundColor: Color
+    let borderColor: Color?
+    let fontWeight: Font.Weight
+    let reduceMotion: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        StyledBody(
+            configuration: configuration,
+            backgroundColor: backgroundColor,
+            foregroundColor: foregroundColor,
+            borderColor: borderColor,
+            fontWeight: fontWeight,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    private struct StyledBody: View {
+        let configuration: Configuration
+        let backgroundColor: Color
+        let foregroundColor: Color
+        let borderColor: Color?
+        let fontWeight: Font.Weight
+        let reduceMotion: Bool
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .font(.body.weight(fontWeight))
+                .foregroundStyle(isEnabled ? foregroundColor : foregroundColor.opacity(0.68))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(
+                    isEnabled ? backgroundColor : backgroundColor.opacity(0.42),
+                    in: Capsule()
+                )
+                .overlay {
+                    if let borderColor {
+                        Capsule()
+                            .strokeBorder(borderColor, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .opacity(configuration.isPressed ? 0.84 : 1)
+                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
+                .contentShape(Capsule())
+        }
+    }
+}
+
 /// Interactive in-app sandbox that exercises the exact `TranslationSessionController`
 /// pipeline, shared configuration store, and saved preferences used by the iOS extension.
 private struct InAppTranslationSandboxSheet: View {
-    private static let sampleText = "Hello! Let's verify CPA Quota translation. // keep comment intact"
+    private static let sampleText = "Good design is as little design as possible."
+    private static let resultTopAnchor = "sandbox.translation.result.top"
+    private static let resultBottomAnchor = "sandbox.translation.result.bottom"
+    private static let autoScrollThreshold = 220
 
     let readiness: CPAQuotaSession.SystemTranslationReadiness?
     @State private var controller: TranslationSessionController
     @State private var copiedRecently = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var userScrolledUp = false
+    @FocusState private var isSourceFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.brandPalette) private var palette
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         configStore: any TranslationSharedConfigurationStore,
@@ -773,24 +833,23 @@ private struct InAppTranslationSandboxSheet: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             BrandCanvasBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    readinessBanner
-                    languageAndPresetControls
-                    sourceCard
-                    resultCard
-                }
-                .padding(16)
+
+            VStack(spacing: 12) {
+                notReadyWarningBanner
+                topControlRow
+                unifiedTranslationCard
+                actionBar
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            actionBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(palette.canvasBase.opacity(0.95))
-        }
+        #if os(macOS)
+        .frame(minWidth: 460, minHeight: 480)
+        #endif
         .navigationTitle("系统翻译试翻")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -804,7 +863,16 @@ private struct InAppTranslationSandboxSheet: View {
             }
         }
         .task {
-            await controller.loadAndStart(initialText: Self.sampleText)
+            userScrolledUp = false
+            await controller.loadAndStart(initialText: Self.sampleText, allowsInlineDirectives: true)
+        }
+        .onChange(of: controller.phase) { oldPhase, newPhase in
+            if case .streaming = newPhase {
+                if case .streaming = oldPhase {
+                    return
+                }
+                userScrolledUp = false
+            }
         }
         .onDisappear {
             controller.stopStreaming()
@@ -813,260 +881,352 @@ private struct InAppTranslationSandboxSheet: View {
         }
     }
 
+    private var activeModelID: String? {
+        controller.configuration?.modelID ?? readiness?.effectiveModelID
+    }
+
+    private var isUnconfiguredPhase: Bool {
+        if case .unconfigured = controller.phase { return true }
+        return false
+    }
+
+    private var shouldShowCardUtilityBar: Bool {
+        !controller.isStreaming && (controller.canCopy || controller.hasSendableEditedDraft)
+    }
+
+    // MARK: - Warning Banner (Only When Not Ready)
+
     @ViewBuilder
-    private var readinessBanner: some View {
-        if let readiness {
-            let color: Color = readiness.isReady ? palette.statusOK : palette.statusWarn
+    private var notReadyWarningBanner: some View {
+        if let readiness, !readiness.isReady {
             HStack(alignment: .top, spacing: 8) {
-                Image(systemName: readiness.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(color)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(palette.statusWarn)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(readiness.isReady ? "扩展配置已就绪" : "扩展配置尚未就绪")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(color)
-                    if let reason = readiness.blockingReason, !reason.isEmpty {
-                        Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(palette.textSecondary)
-                    } else if let modelID = controller.configuration?.modelID ?? readiness.effectiveModelID {
-                        Text("当前翻译模型：\(modelID)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                Spacer(minLength: 4)
+                Text(readiness.blockingReason ?? "扩展配置尚未就绪，请先在对话设置中完成配置。")
+                    .font(.footnote)
+                    .foregroundStyle(palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(12)
-            .quotaContentSurface(cornerRadius: 16)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                palette.statusWarn.opacity(palette.isDark ? 0.16 : 0.10),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
         }
     }
 
-    private var languageAndPresetControls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Menu {
-                    Button {
-                        controller.selectSourceLanguage(.auto)
-                    } label: {
-                        menuSelectionLabel("自动检测", selected: controller.sourceLanguage == .auto)
-                    }
-                    Divider()
-                    ForEach(TranslationLanguage.Region.allCases) { region in
-                        Section(region.displayName) {
-                            ForEach(region.languages) { language in
-                                Button {
-                                    controller.selectSourceLanguage(.language(language))
-                                } label: {
-                                    menuSelectionLabel(
-                                        language.displayName,
-                                        selected: controller.sourceLanguage == .language(language)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    languagePillLabel(controller.sourceLanguage.displayName)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
+    // MARK: - Top Control Row
 
+    private var topControlRow: some View {
+        HStack(spacing: 8) {
+            languagePairCapsule
+            styleModeMenu
+        }
+    }
+
+    private var languagePairCapsule: some View {
+        HStack(spacing: 2) {
+            sourceLanguageMenu
+
+            Button {
+                controller.swapLanguages()
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(minWidth: 32, minHeight: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("交换源语言与目标语言")
+
+            targetLanguageMenu
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 36)
+        .background(palette.insetSurface, in: Capsule())
+        .overlay {
+            if contrast == .increased {
+                Capsule()
+                    .strokeBorder(palette.textSecondary, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var sourceLanguageMenu: some View {
+        Menu {
+            commonPresetsMenuSection
+
+            Section {
                 Button {
-                    controller.swapLanguages()
+                    controller.selectSourceLanguage(.auto)
                 } label: {
-                    Image(systemName: "arrow.left.arrow.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.textSecondary)
-                        .frame(width: 32, height: 32)
-                        .background(palette.insetSurface, in: Circle())
-                        .frame(minWidth: 38, minHeight: 38)
-                        .contentShape(Circle())
+                    menuSelectionLabel("自动检测", selected: controller.sourceLanguage == .auto)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("交换源语言与目标语言")
+            }
 
-                Menu {
-                    Button {
-                        controller.selectTargetLanguage(.smartZhEn)
-                    } label: {
-                        menuSelectionLabel("中⇄英智能", selected: controller.targetLanguage == .smartZhEn)
-                    }
-                    Divider()
-                    ForEach(TranslationLanguage.Region.allCases) { region in
-                        Section(region.displayName) {
-                            ForEach(region.languages) { language in
-                                Button {
-                                    controller.selectTargetLanguage(.language(language))
-                                } label: {
-                                    menuSelectionLabel(
-                                        language.displayName,
-                                        selected: controller.targetLanguage == .language(language)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    languagePillLabel(controller.targetLanguage.displayName)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
-
-                Spacer(minLength: 2)
-
-                let isCustomStyle = controller.styleMode != .standard
-                Menu {
-                    ForEach(TranslationStyleMode.allCases) { mode in
+            ForEach(TranslationLanguage.Region.allCases) { region in
+                Section(region.displayName) {
+                    ForEach(region.languages) { language in
                         Button {
-                            controller.selectStyleMode(mode)
+                            controller.selectSourceLanguage(.language(language))
                         } label: {
                             menuSelectionLabel(
-                                mode.displayName,
-                                symbol: mode.symbolName,
-                                selected: controller.styleMode == mode
+                                language.displayName,
+                                selected: controller.sourceLanguage == .language(language)
                             )
                         }
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: controller.styleMode.symbolName)
-                            .font(.caption2.weight(.semibold))
-                            .accessibilityHidden(true)
-                        Text(controller.styleMode.shortName)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .accessibilityHidden(true)
-                    }
-                    .foregroundStyle(isCustomStyle ? palette.actionTint : palette.textPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 36)
-                    .background(isCustomStyle ? palette.accentSoft : palette.contentSurface, in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                isCustomStyle ? palette.accent.opacity(0.6) : palette.trackBackground,
-                                lineWidth: isCustomStyle ? 1 : 0.75
-                            )
-                            .allowsHitTesting(false)
-                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
+            }
+        } label: {
+            languageMenuSegmentLabel(controller.sourceLanguage.displayName)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
+    }
+
+    private var targetLanguageMenu: some View {
+        Menu {
+            commonPresetsMenuSection
+
+            Section {
+                Button {
+                    controller.selectTargetLanguage(.smartZhEn)
+                } label: {
+                    menuSelectionLabel("中⇄英智能", selected: controller.targetLanguage == .smartZhEn)
+                }
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(TranslationQuickPreset.builtInPresets) { preset in
-                        let isActive = controller.activeQuickPresetID == preset.id
+            ForEach(TranslationLanguage.Region.allCases) { region in
+                Section(region.displayName) {
+                    ForEach(region.languages) { language in
                         Button {
-                            controller.applyPreset(preset)
+                            controller.selectTargetLanguage(.language(language))
                         } label: {
-                            Text(preset.title)
-                                .font(.caption.weight(isActive ? .semibold : .medium))
-                                .foregroundStyle(isActive ? palette.actionTint : palette.textSecondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .frame(minHeight: 30)
-                                .background(
-                                    isActive ? palette.accentSoft : palette.contentSurface,
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            isActive ? palette.accent.opacity(0.65) : palette.trackBackground,
-                                            lineWidth: isActive ? 1 : 0.75
-                                        )
-                                        .allowsHitTesting(false)
-                                }
+                            menuSelectionLabel(
+                                language.displayName,
+                                selected: controller.targetLanguage == .language(language)
+                            )
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isActive ? [.isSelected] : [])
                     }
                 }
-                .padding(.vertical, 1)
+            }
+        } label: {
+            languageMenuSegmentLabel(controller.targetLanguage.displayName)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
+    }
+
+    private var commonPresetsMenuSection: some View {
+        Section("常用") {
+            ForEach(Array(TranslationQuickPreset.builtInPresets.prefix(7))) { preset in
+                Button {
+                    controller.applyPreset(preset)
+                } label: {
+                    menuSelectionLabel(
+                        preset.title,
+                        selected: controller.activeQuickPresetID == preset.id
+                    )
+                }
             }
         }
     }
 
-    private var sourceCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("试翻原文")
-                .font(.caption.weight(.semibold))
+    private func languageMenuSegmentLabel(_ title: String) -> some View {
+        HStack(spacing: 3) {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(palette.textMuted)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, minHeight: 36)
+        .contentShape(Rectangle())
+    }
 
-            Divider()
-                .overlay(palette.trackBackground)
-
-            TextField("输入要试翻的原文", text: $controller.sourceText, axis: .vertical)
-                .font(.body)
-                .foregroundStyle(palette.textPrimary)
-                .lineLimit(2...6)
-
-            Divider()
-                .overlay(palette.trackBackground)
-
-            HStack(spacing: 8) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.caption)
-                    .foregroundStyle(palette.textMuted)
-                    .accessibilityHidden(true)
-                TextField(
-                    "附加要求（可选，如：保留专业术语、更口语）",
-                    text: $controller.customInstruction
-                )
-                .font(.subheadline)
-                .foregroundStyle(palette.textPrimary)
-                .submitLabel(.send)
-                .onSubmit {
-                    controller.submitCurrentTranslation()
+    private var styleModeMenu: some View {
+        let isCustomStyle = controller.styleMode != .standard
+        return Menu {
+            ForEach(TranslationStyleMode.allCases) { mode in
+                Button {
+                    controller.selectStyleMode(mode)
+                } label: {
+                    menuSelectionLabel(
+                        mode.displayName,
+                        symbol: mode.symbolName,
+                        selected: controller.styleMode == mode
+                    )
                 }
-                if !controller.customInstruction.isEmpty {
+            }
+
+            if let modelID = activeModelID {
+                Section {
+                    Text("当前模型：\(modelID)")
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: controller.styleMode.symbolName)
+                    .font(.caption.weight(.medium))
+                    .accessibilityHidden(true)
+                Text(controller.styleMode.shortName)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(isCustomStyle ? palette.actionTint : palette.textPrimary)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
+            .background(isCustomStyle ? palette.accentSoft : palette.insetSurface, in: Capsule())
+            .overlay {
+                if contrast == .increased {
+                    Capsule()
+                        .strokeBorder(isCustomStyle ? palette.accent : palette.textSecondary, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
+    }
+
+    // MARK: - Unified Two-Section Card
+
+    private var unifiedTranslationCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            sourceSection
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+
+            Divider()
+                .overlay(palette.trackBackground.opacity(0.8))
+                .padding(.horizontal, 16)
+
+            translationSection
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, shouldShowCardUtilityBar ? 6 : 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(palette.contentSurface, in: shape)
+        .overlay {
+            shape.strokeBorder(
+                isSourceFocused
+                    ? palette.accent
+                    : (contrast == .increased ? palette.textSecondary : palette.trackBackground.opacity(0.65)),
+                lineWidth: isSourceFocused ? 1.25 : (contrast == .increased ? 1 : 0.5)
+            )
+            .allowsHitTesting(false)
+        }
+    }
+
+    private var sourceSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("原文")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.textMuted)
+                Spacer(minLength: 6)
+                Text("末尾可加 //要求（如 //翻译成日文）")
+                    .font(.caption2)
+                    .foregroundStyle(palette.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            sourceInputField
+
+            if let previewDirective = controller.parsedEditedDraft.customDirective {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkle")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.actionTint)
+                        .accessibilityHidden(true)
+                    Text("将执行要求：\(previewDirective)")
+                        .font(.caption)
+                        .foregroundStyle(palette.actionTint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Button {
-                        controller.customInstruction = ""
+                        controller.clearActiveDirectiveAndRetranslate()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(palette.textMuted)
+                            .foregroundStyle(palette.actionTint.opacity(0.75))
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("清空附加要求")
+                    .accessibilityLabel("清除指令并重新试翻")
                 }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(palette.accentSoft, in: Capsule())
+                .padding(.top, 2)
             }
         }
-        .padding(14)
-        .quotaContentSurface(cornerRadius: 18)
     }
 
-    private var resultCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("试翻译文")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.textMuted)
+    @ViewBuilder
+    private var sourceInputField: some View {
+        let field = TextField(
+            "输入要试翻的原文，末尾可加 //翻译成日文 等要求",
+            text: $controller.sourceText,
+            axis: .vertical
+        )
+        .font(.body)
+        .foregroundStyle(palette.textPrimary)
+        .lineLimit(2...6)
+        .focused($isSourceFocused)
 
-                if controller.styleMode != .standard {
-                    Text(controller.styleMode.displayName)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(palette.actionTint)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(palette.accentSoft, in: Capsule())
+        #if os(iOS)
+        field
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Button("//") {
+                        insertDirectiveDelimiter()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.actionTint)
+                    .accessibilityLabel("插入斜杠指令分隔符")
+
+                    Spacer()
+
+                    Button("收起") {
+                        isSourceFocused = false
+                    }
+
+                    Button("试翻") {
+                        submitDraft()
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(palette.actionTint)
+                    .disabled(!controller.hasSendableEditedDraft)
                 }
-
-                Spacer()
-                sandboxStatusBadge
             }
+        #else
+        field
+        #endif
+    }
 
-            Divider()
-                .overlay(palette.trackBackground)
-
+    private var translationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             if case .unconfigured(let reason) = controller.phase {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "key.slash")
@@ -1076,32 +1236,91 @@ private struct InAppTranslationSandboxSheet: View {
                     Text(unconfiguredMessage(reason))
                         .font(.footnote)
                         .foregroundStyle(palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 4)
+                Spacer(minLength: 0)
             } else {
-                if !controller.currentResultText.isEmpty {
-                    Text(controller.currentResultText)
-                        .font(.body)
-                        .foregroundStyle(palette.textPrimary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if controller.isStreaming {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(controller.isThinkingOnly ? "模型正在思考，等待输出译文…" : "正在请求 CPA 模型…")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.textSecondary)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.resultTopAnchor)
+
+                            if !controller.currentResultText.isEmpty {
+                                Text(controller.currentResultText)
+                                    .font(.body)
+                                    .lineSpacing(4)
+                                    .foregroundStyle(palette.textPrimary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if controller.isStreaming {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                        Text("正在生成…")
+                                            .font(.caption)
+                                            .foregroundStyle(palette.textMuted)
+                                    }
+                                    .padding(.top, 2)
+                                }
+                            } else if controller.isStreaming {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(controller.isThinkingOnly ? "正在思考…" : "正在翻译…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(palette.textSecondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
+                            } else if case .idle = controller.phase {
+                                Text("输入原文后点击下方「开始试翻」。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(palette.textMuted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            if case .stopped = controller.phase {
+                                Text("已停止生成")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.statusWarn)
+                                    .padding(.top, 2)
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id(Self.resultBottomAnchor)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                } else if case .idle = controller.phase {
-                    Text("输入原文后点击下方「开始试翻」。")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 6).onChanged { _ in
+                            if controller.isStreaming {
+                                userScrolledUp = true
+                            }
+                        }
+                    )
+                    .onChange(of: controller.currentResultText) { _, newText in
+                        guard controller.isStreaming,
+                              !userScrolledUp,
+                              newText.count > Self.autoScrollThreshold else {
+                            return
+                        }
+                        scrollToResultBottom(proxy)
+                    }
+                    .onChange(of: controller.phase) { oldPhase, newPhase in
+                        if case .streaming = oldPhase,
+                           case .completed(let finalText) = newPhase,
+                           !userScrolledUp,
+                           finalText.count > Self.autoScrollThreshold {
+                            scrollToResultTop(proxy)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if case .failed(let failure, _) = controller.phase {
                     HStack(alignment: .top, spacing: 8) {
@@ -1112,57 +1331,100 @@ private struct InAppTranslationSandboxSheet: View {
                         Text(failureMessage(failure))
                             .font(.footnote)
                             .foregroundStyle(palette.statusError)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(10)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
                     .background(
                         palette.statusError.opacity(palette.isDark ? 0.16 : 0.10),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                 }
+
+                if shouldShowCardUtilityBar {
+                    HStack(spacing: 16) {
+                        if controller.hasSendableEditedDraft {
+                            Button {
+                                submitDraft()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .frame(minWidth: 36, minHeight: 36)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("重新试翻")
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if controller.canCopy {
+                            Button {
+                                copyResult()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                                        .font(.subheadline.weight(.medium))
+                                    if copiedRecently {
+                                        Text("已复制")
+                                            .font(.caption.weight(.medium))
+                                    }
+                                }
+                                .foregroundStyle(copiedRecently ? palette.actionTint : palette.textSecondary)
+                                .frame(minWidth: 36, minHeight: 36)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
+                        }
+                    }
+                }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 130, alignment: .topLeading)
-        .quotaContentSurface(cornerRadius: 18)
     }
 
-    private var actionBar: some View {
-        NativeGlassActionGroup(spacing: 10) {
-            HStack(spacing: 10) {
-                if controller.isStreaming {
-                    Button {
-                        controller.stopStreaming()
-                    } label: {
-                        Text("停止生成")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .quotaSecondaryButtonStyle()
-                } else {
-                    Button {
-                        copyResult()
-                    } label: {
-                        Text(copiedRecently ? "已复制" : "复制译文")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .quotaSecondaryButtonStyle()
-                    .disabled(!controller.canCopy)
+    // MARK: - Bottom Action Bar
 
-                    Button {
-                        if case .unconfigured = controller.phase {
-                            Task {
-                                await controller.loadAndStart(initialText: controller.sourceText)
-                            }
-                        } else {
-                            controller.submitCurrentTranslation()
-                        }
-                    } label: {
-                        Text(primaryActionTitle)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .quotaPrimaryButtonStyle()
-                    .disabled(!controller.hasSendableSource)
+    private var actionBar: some View {
+        let primaryStyle = SandboxPillButtonStyle(
+            backgroundColor: palette.accent,
+            foregroundColor: Color.white,
+            borderColor: nil,
+            fontWeight: .semibold,
+            reduceMotion: reduceMotion
+        )
+        let secondaryStyle = SandboxPillButtonStyle(
+            backgroundColor: palette.insetSurface,
+            foregroundColor: palette.textPrimary,
+            borderColor: contrast == .increased ? palette.textSecondary : nil,
+            fontWeight: .medium,
+            reduceMotion: reduceMotion
+        )
+
+        return HStack(spacing: 10) {
+            if controller.isStreaming {
+                Button("停止生成") {
+                    controller.stopStreaming()
                 }
+                .buttonStyle(secondaryStyle)
+            } else {
+                Button(primaryActionTitle) {
+                    if isUnconfiguredPhase {
+                        isSourceFocused = false
+                        Task {
+                            await controller.loadAndStart(
+                                initialText: controller.sourceText,
+                                allowsInlineDirectives: true
+                            )
+                        }
+                    } else {
+                        submitDraft()
+                    }
+                }
+                .buttonStyle(primaryStyle)
+                .disabled(!isUnconfiguredPhase && !controller.hasSendableEditedDraft)
             }
         }
     }
@@ -1178,71 +1440,6 @@ private struct InAppTranslationSandboxSheet: View {
     }
 
     @ViewBuilder
-    private var sandboxStatusBadge: some View {
-        switch controller.phase {
-        case .streaming:
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(palette.accent)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(controller.isThinkingOnly ? "思考中…" : "流式生成中…")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.actionTint)
-            }
-        case .completed:
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(palette.statusOK)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text("已完成")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(palette.statusOK)
-            }
-        case .stopped:
-            Text("已中断")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.statusWarn)
-        case .failed:
-            Text("请求失败")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.statusError)
-        case .unconfigured:
-            Text("未就绪")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.statusWarn)
-        case .idle:
-            EmptyView()
-        }
-    }
-
-    private func languagePillLabel(_ title: String) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.textPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.textMuted)
-                .accessibilityHidden(true)
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 36)
-        .background(palette.contentSurface, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(
-                    contrast == .increased ? palette.textSecondary : palette.trackBackground,
-                    lineWidth: contrast == .increased ? 1 : 0.75
-                )
-                .allowsHitTesting(false)
-        }
-    }
-
-    @ViewBuilder
     private func menuSelectionLabel(_ title: String, symbol: String? = nil, selected: Bool) -> some View {
         if selected {
             Label(title, systemImage: "checkmark")
@@ -1250,6 +1447,46 @@ private struct InAppTranslationSandboxSheet: View {
             Label(title, systemImage: symbol)
         } else {
             Text(title)
+        }
+    }
+
+    private func submitDraft() {
+        isSourceFocused = false
+        guard controller.hasSendableEditedDraft else { return }
+        controller.submitManualDraft()
+    }
+
+    private func insertDirectiveDelimiter() {
+        let current = controller.sourceText
+        let trimmedEnd = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard controller.parsedEditedDraft.customDirective == nil,
+              !trimmedEnd.hasSuffix("//") else {
+            return
+        }
+        if current.isEmpty || current.last?.isWhitespace == true {
+            controller.sourceText += "//"
+        } else {
+            controller.sourceText += " //"
+        }
+    }
+
+    private func scrollToResultBottom(_ proxy: ScrollViewProxy) {
+        if reduceMotion {
+            proxy.scrollTo(Self.resultBottomAnchor, anchor: .bottom)
+        } else {
+            withAnimation(.easeOut(duration: 0.14)) {
+                proxy.scrollTo(Self.resultBottomAnchor, anchor: .bottom)
+            }
+        }
+    }
+
+    private func scrollToResultTop(_ proxy: ScrollViewProxy) {
+        if reduceMotion {
+            proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
+        } else {
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
+            }
         }
     }
 

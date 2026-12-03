@@ -239,6 +239,240 @@ struct TranslationSessionControllerTests {
         #expect(request.prompt.contains("// TODO: fix later"))
     }
 
+    @Test func manualEditExtractsInlineDirectiveAndTranslatesCleanedSource() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "")
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "Hello! Let's verify CPA Quota translation. // 翻译成日文"
+        fixture.controller.applyEditsAndTranslate()
+
+        #expect(fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == "翻译成日文")
+        #expect(fixture.controller.parsedInput.sourceText == "Hello! Let's verify CPA Quota translation.")
+        #expect(fixture.controller.parsedInput.customDirective == "翻译成日文")
+
+        await fixture.engine.waitForRequestCount(1)
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.prompt.contains("<custom_instruction>"))
+        #expect(request.prompt.contains("翻译成日文"))
+        #expect(request.prompt.contains("Hello! Let's verify CPA Quota translation."))
+        #expect(!request.prompt.contains("// 翻译成日文"))
+    }
+
+    @Test func sandboxLoadAndStartParsesInlineDirectiveFromStart() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(
+            initialText: "hello // 翻译成日文",
+            allowsInlineDirectives: true
+        )
+        #expect(fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == "翻译成日文")
+        #expect(fixture.controller.parsedInput.sourceText == "hello")
+
+        await fixture.engine.waitForRequestCount(1)
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.prompt.contains("<custom_instruction>"))
+        #expect(request.prompt.contains("翻译成日文"))
+        #expect(request.prompt.contains("hello"))
+        #expect(!request.prompt.contains("// 翻译成日文"))
+    }
+
+    @Test func retranslationAfterManualInlineDirectiveKeepsHonoringDirective() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "")
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "hello // 翻译成日文"
+        fixture.controller.applyEditsAndTranslate()
+
+        await fixture.engine.waitForRequestCount(1)
+        let firstCompleted = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(firstCompleted)
+
+        fixture.controller.submitCurrentTranslation()
+        await fixture.engine.waitForRequestCount(2)
+        let secondCompleted = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(secondCompleted)
+        #expect(fixture.controller.activeDirective == "翻译成日文")
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("<custom_instruction>"))
+        #expect(secondRequest.prompt.contains("翻译成日文"))
+        #expect(secondRequest.prompt.contains("hello"))
+        #expect(!secondRequest.prompt.contains("// 翻译成日文"))
+    }
+
+    @Test func clearActiveDirectiveAndRetranslateStripsInlineDirectiveAndUsesCleanSource() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "")
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "hello // 翻译成日文"
+        fixture.controller.applyEditsAndTranslate()
+
+        await fixture.engine.waitForRequestCount(1)
+        let firstCompleted = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(firstCompleted)
+        #expect(fixture.controller.activeDirective == "翻译成日文")
+
+        fixture.controller.clearActiveDirectiveAndRetranslate()
+        #expect(fixture.controller.customInstruction.isEmpty)
+        #expect(fixture.controller.sourceText == "hello")
+        #expect(fixture.controller.activeDirective == nil)
+
+        await fixture.engine.waitForRequestCount(2)
+        let secondCompleted = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(secondCompleted)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("hello"))
+        #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+        #expect(!secondRequest.prompt.contains("// 翻译成日文"))
+    }
+
+    @Test func submitManualDraftParsesInlineDirectiveAndDirectiveOnlyDraftIsNotSendable() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "")
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+
+        fixture.controller.sourceText = "// 翻译成日文"
+        #expect(!fixture.controller.hasSendableEditedDraft)
+        #expect(fixture.controller.parsedEditedDraft.customDirective == "翻译成日文")
+
+        fixture.controller.submitManualDraft()
+        #expect(fixture.controller.usesManualDirectiveParsing)
+        #expect(!fixture.controller.hasSendableSource)
+        let requestsAfterDirectiveOnly = await fixture.engine.recordedRequests
+        #expect(requestsAfterDirectiveOnly.isEmpty)
+
+        fixture.controller.sourceText = "hello // 翻译成日文"
+        #expect(fixture.controller.hasSendableEditedDraft)
+        fixture.controller.submitManualDraft()
+        #expect(fixture.controller.usesManualDirectiveParsing)
+        #expect(!fixture.controller.isEditingInput)
+        #expect(fixture.controller.activeDirective == "翻译成日文")
+
+        await fixture.engine.waitForRequestCount(1)
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.prompt.contains("<custom_instruction>"))
+        #expect(request.prompt.contains("翻译成日文"))
+        #expect(request.prompt.contains("hello"))
+        #expect(!request.prompt.contains("// 翻译成日文"))
+    }
+
+    @Test func cancelEditingRestoresSourceInstructionAndManualParsingMode() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "", allowsInlineDirectives: true)
+        #expect(fixture.controller.usesManualDirectiveParsing)
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "edited // 翻译成日文"
+        fixture.controller.customInstruction = "保持简洁"
+        fixture.controller.cancelEditing()
+        #expect(fixture.controller.sourceText.isEmpty)
+        #expect(fixture.controller.customInstruction.isEmpty)
+        #expect(fixture.controller.usesManualDirectiveParsing)
+
+        await fixture.controller.loadAndStart(initialText: "")
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "edited // 翻译成日文"
+        fixture.controller.customInstruction = "保持简洁"
+        fixture.controller.cancelEditing()
+        #expect(fixture.controller.sourceText.isEmpty)
+        #expect(fixture.controller.customInstruction.isEmpty)
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+    }
+
+    @Test func unchangedCodeCommentEditPreservesVerbatimSystemSelection() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "let x = 1 // counter")
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+        await fixture.engine.waitForRequestCount(1)
+
+        fixture.controller.beginEditing()
+        fixture.controller.applyEditsAndTranslate()
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == nil)
+        #expect(fixture.controller.sourceText == "let x = 1 // counter")
+
+        await fixture.engine.waitForRequestCount(2)
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("let x = 1 // counter"))
+        #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+    }
+
     @Test func emptyOrWhitespaceOnlyCompletionFailsAsInvalidResponse() async throws {
         let eventSets: [[ChatEngineEvent]] = [
             [],
