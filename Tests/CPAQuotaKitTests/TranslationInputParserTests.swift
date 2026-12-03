@@ -53,4 +53,10 @@ struct TranslationInputParserTests {
         #expect(parsed.customDirective == "翻译到日语")
         #expect(!parsed.hasSendableSource)
     }
+
+    @Test func legacyParserWouldSplitCodeCommentsSoSystemSelectedTextBypassesIt() {
+        let parsed = TranslationInputParser.parse("let x = 1 // counter")
+        #expect(parsed.sourceText == "let x = 1")
+        #expect(parsed.customDirective == "counter")
+    }
 }
