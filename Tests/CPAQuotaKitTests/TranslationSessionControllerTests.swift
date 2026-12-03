@@ -5,13 +5,46 @@ import Testing
 import CPAQuotaTranslation
 import CPAQuotaUI
 
+private enum TranslationStreamTerminal: Sendable {
+    case finish
+    case failNetwork
+    case hold
+}
+
+private struct TranslationStreamPlan: Sendable {
+    var events: [ChatEngineEvent]
+    var terminal: TranslationStreamTerminal
+    var gateAfterEventCount: Int?
+    var gate: TestGate?
+
+    init(
+        events: [ChatEngineEvent],
+        terminal: TranslationStreamTerminal = .finish,
+        gateAfterEventCount: Int? = nil,
+        gate: TestGate? = nil
+    ) {
+        self.events = events
+        self.terminal = terminal
+        self.gateAfterEventCount = gateAfterEventCount
+        self.gate = gate
+    }
+
+    static func completing(_ texts: [String]) -> TranslationStreamPlan {
+        TranslationStreamPlan(
+            events: texts.map { ChatEngineEvent.snapshot(text: $0, reasoning: nil) },
+            terminal: .finish
+        )
+    }
+}
+
 private actor StubTranslationEngine: ChatEngine {
     private(set) var recordedRequests: [ChatEngineRequest] = []
-    private let responder: @Sendable (ChatEngineRequest, Int) -> [String]
+    private let responder: @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan
     private var firstChunkYielded = false
     private var firstChunkWaiters: [CheckedContinuation<Void, Never>] = []
+    private var requestWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
-    init(responder: @escaping @Sendable (ChatEngineRequest, Int) -> [String]) {
+    init(responder: @escaping @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan) {
         self.responder = responder
     }
 
@@ -19,29 +52,36 @@ private actor StubTranslationEngine: ChatEngine {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let index = await self.record(request)
-                if index == 1 {
-                    continuation.yield(.snapshot(text: "你", reasoning: nil))
-                    await self.onFirstChunkYielded()
+                let plan = await self.plan(for: request, index: index)
+                var emittedEvents = 0
+                for event in plan.events {
+                    if Task.isCancelled {
+                        continuation.finish(throwing: CancellationError())
+                        return
+                    }
+                    continuation.yield(event)
+                    emittedEvents += 1
+                    if case .snapshot = event {
+                        await self.noteChunkYielded()
+                    }
+                    if plan.gateAfterEventCount == emittedEvents, let gate = plan.gate {
+                        await gate.enter()
+                    }
+                }
+
+                switch plan.terminal {
+                case .finish:
+                    continuation.finish()
+                case .failNetwork:
+                    continuation.finish(throwing: URLError(.networkConnectionLost))
+                case .hold:
                     do {
-                        try await Task.sleep(for: .seconds(10))
+                        try await Task.sleep(for: .seconds(30))
                         continuation.finish()
                     } catch {
                         continuation.finish(throwing: error)
                     }
-                    return
                 }
-
-                let chunks = self.responder(request, index)
-                for chunk in chunks {
-                    do {
-                        try Task.checkCancellation()
-                    } catch {
-                        continuation.finish(throwing: error)
-                        return
-                    }
-                    continuation.yield(.snapshot(text: chunk, reasoning: nil))
-                }
-                continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
         }
@@ -60,12 +100,30 @@ private actor StubTranslationEngine: ChatEngine {
         }
     }
 
+    func waitForRequestCount(_ count: Int) async {
+        if recordedRequests.count >= count { return }
+        await withCheckedContinuation { continuation in
+            if recordedRequests.count >= count {
+                continuation.resume()
+            } else {
+                requestWaiters.append((count: count, continuation: continuation))
+            }
+        }
+    }
+
     private func record(_ request: ChatEngineRequest) -> Int {
         recordedRequests.append(request)
+        let ready = requestWaiters.filter { $0.count <= recordedRequests.count }
+        requestWaiters.removeAll { $0.count <= recordedRequests.count }
+        for waiter in ready { waiter.continuation.resume() }
         return recordedRequests.count
     }
 
-    private func onFirstChunkYielded() {
+    private func plan(for request: ChatEngineRequest, index: Int) -> TranslationStreamPlan {
+        responder(request, index)
+    }
+
+    private func noteChunkYielded() {
         firstChunkYielded = true
         let waiters = firstChunkWaiters
         firstChunkWaiters.removeAll()
@@ -83,71 +141,374 @@ private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
     return condition()
 }
 
+private struct TranslationControllerFixture {
+    let directory: URL
+    let configStore: SharedTranslationConfigurationStore
+    let preferencesStore: MemoryTranslationPreferencesStore
+    let secrets: MemorySecretStore
+    let engine: StubTranslationEngine
+    let controller: TranslationSessionController
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+@MainActor
+private func makeTranslationControllerFixture(
+    responder: @escaping @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan
+) async throws -> TranslationControllerFixture {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TranslationControllerTest-\(UUID().uuidString)", isDirectory: true)
+    let store = SharedTranslationConfigurationStore(directoryURL: dir)
+    let server = try CPAServer(baseURL: "https://cpa.example.com")
+    let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
+    try store.write(config)
+
+    let secrets = MemorySecretStore()
+    try await secrets.saveSecret(
+        #"{"v":1,"key":"sk-test-0001","manual":false}"#,
+        account: config.apiKeyAccount
+    )
+    let preferencesStore = MemoryTranslationPreferencesStore()
+    let engine = StubTranslationEngine(responder: responder)
+    let controller = TranslationSessionController(
+        configStore: store,
+        preferencesStore: preferencesStore,
+        secrets: secrets,
+        engine: engine
+    )
+    return TranslationControllerFixture(
+        directory: dir,
+        configStore: store,
+        preferencesStore: preferencesStore,
+        secrets: secrets,
+        engine: engine,
+        controller: controller
+    )
+}
+
 @Suite("Translation session controller")
+@MainActor
 struct TranslationSessionControllerTests {
-    @MainActor
-    @Test func autoTranslatesThenInterruptsAndResendsWithDirective() async throws {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("TranslationControllerTest-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let store = SharedTranslationConfigurationStore(directoryURL: dir)
-        let server = try CPAServer(baseURL: "https://cpa.example.com")
-        let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
-        try store.write(config)
-
-        let secrets = MemorySecretStore()
-        try await secrets.saveSecret(
-            #"{"v":1,"key":"sk-test-0001","manual":false}"#,
-            account: config.apiKeyAccount
-        )
-
-        let engine = StubTranslationEngine { request, _ in
-            if request.prompt.contains("翻译到日语") {
-                return ["こんにち", "こんにちは"]
-            }
-            return ["fallback"]
+    @Test func loadAndStartTreatsInlineCommentAsVerbatimSource() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
         }
+        defer { fixture.cleanup() }
 
-        let controller = TranslationSessionController(configStore: store, secrets: secrets, engine: engine)
-        await controller.loadAndStart(initialText: "hello")
-        await engine.waitForFirstChunk()
-        let receivedFirstChunk = await waitUntil { controller.currentResultText == "你" }
-        #expect(receivedFirstChunk)
-
-        controller.beginEditing()
-        #expect(controller.isEditingInput)
-        #expect(!controller.isStreaming)
-        #expect(controller.currentResultText == "你")
-
-        controller.endEditing()
-        #expect(!controller.isEditingInput)
-        controller.draftInput = "hello //翻译到日语"
-        controller.submitCurrentDraft()
+        await fixture.controller.loadAndStart(initialText: "let x = 1 // counter")
+        #expect(fixture.controller.hasSendableSource)
+        #expect(fixture.controller.activeDirective == nil)
 
         let completed = await waitUntil {
-            if case .completed = controller.phase { return true }
+            if case .completed = fixture.controller.phase { return true }
             return false
         }
         #expect(completed)
-        #expect(controller.phase == .completed(finalText: "こんにちは"))
-        #expect(controller.activeDirective == "翻译到日语")
-        #expect(controller.canCopyOrReplace)
-        let requests = await engine.recordedRequests
-        #expect(requests.count == 2)
-        #expect(requests[1].prompt.contains("<custom_instruction>"))
-        #expect(requests[1].prompt.contains("翻译到日语"))
+        #expect(fixture.controller.phase == .completed(finalText: "translated"))
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.prompt.contains("let x = 1 // counter"))
+        #expect(!request.prompt.contains("<custom_instruction>"))
     }
 
-    @MainActor
+    @Test func loadAndStartTranslatesLeadingDoubleSlashInsteadOfStayingIdle() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["// TODO translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "// TODO: fix later")
+        #expect(fixture.controller.hasSendableSource)
+        #expect(fixture.controller.sourceText == "// TODO: fix later")
+        #expect(fixture.controller.activeDirective == nil)
+
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "// TODO translated"))
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.prompt.contains("// TODO: fix later"))
+    }
+
+    @Test func emptyOrWhitespaceOnlyCompletionFailsAsInvalidResponse() async throws {
+        let eventSets: [[ChatEngineEvent]] = [
+            [],
+            [.snapshot(text: "  \n\t", reasoning: nil)]
+        ]
+
+        for events in eventSets {
+            let fixture = try await makeTranslationControllerFixture { _, _ in
+                TranslationStreamPlan(events: events, terminal: .finish)
+            }
+            await fixture.controller.loadAndStart(initialText: "hello")
+
+            let failed = await waitUntil {
+                if case .failed = fixture.controller.phase { return true }
+                return false
+            }
+            #expect(failed)
+            #expect(fixture.controller.phase == .failed(failure: .invalidResponse, partialText: ""))
+            #expect(!fixture.controller.isThinkingOnly)
+            fixture.cleanup()
+        }
+    }
+
+    @Test func reasoningOnlySnapshotSetsThinkingOnlyUntilActualTextArrives() async throws {
+        let gate = TestGate()
+        let events: [ChatEngineEvent] = [
+            .snapshot(text: "", reasoning: "thinking..."),
+            .snapshot(text: "你好", reasoning: "thinking...")
+        ]
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(events: events, terminal: .finish, gateAfterEventCount: 1, gate: gate)
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let thinkingOnly = await waitUntil { fixture.controller.isThinkingOnly }
+        #expect(thinkingOnly)
+        #expect(fixture.controller.currentResultText.isEmpty)
+        #expect(fixture.controller.isStreaming)
+
+        await gate.open()
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "你好"))
+        #expect(!fixture.controller.isThinkingOnly)
+    }
+
+    @Test func reasoningOnlyStreamEndClearsThinkingOnlyAndFailsInvalidResponse() async throws {
+        let events: [ChatEngineEvent] = [
+            .snapshot(text: "", reasoning: "thinking...")
+        ]
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(events: events, terminal: .finish)
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let failed = await waitUntil {
+            if case .failed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(failed)
+        #expect(fixture.controller.phase == .failed(failure: .invalidResponse, partialText: ""))
+        #expect(!fixture.controller.isThinkingOnly)
+    }
+
+    @Test func editingSnapshotsWithoutCancellingAndAppliesExplicitCustomInstruction() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, index in
+            if index == 1 {
+                return TranslationStreamPlan(
+                    events: [.snapshot(text: "你", reasoning: nil)],
+                    terminal: .hold
+                )
+            }
+            return .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForFirstChunk()
+        let receivedFirstChunk = await waitUntil { fixture.controller.currentResultText == "你" }
+        #expect(receivedFirstChunk)
+        #expect(fixture.controller.isStreaming)
+
+        fixture.controller.beginEditing()
+        #expect(fixture.controller.isEditingInput)
+        #expect(fixture.controller.isStreaming)
+        #expect(fixture.controller.currentResultText == "你")
+
+        fixture.controller.sourceText = "hello world"
+        fixture.controller.customInstruction = "翻译到日语"
+        fixture.controller.cancelEditing()
+        #expect(fixture.controller.sourceText == "hello")
+        #expect(fixture.controller.customInstruction.isEmpty)
+        #expect(fixture.controller.activeDirective == nil)
+        #expect(!fixture.controller.isEditingInput)
+        #expect(fixture.controller.isStreaming)
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "hello world"
+        fixture.controller.customInstruction = "翻译到日语"
+        fixture.controller.applyEditsAndTranslate()
+        #expect(!fixture.controller.isEditingInput)
+        #expect(fixture.controller.activeDirective == "翻译到日语")
+
+        await fixture.engine.waitForRequestCount(2)
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "こんにちは"))
+        #expect(fixture.controller.canCopy)
+        #expect(fixture.controller.canReplace)
+        #expect(fixture.controller.canCopyOrReplace)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let firstRequest = try #require(requests.first)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(!firstRequest.prompt.contains("<custom_instruction>"))
+        #expect(secondRequest.prompt.contains("hello world"))
+        #expect(secondRequest.prompt.contains("<custom_instruction>"))
+        #expect(secondRequest.prompt.contains("翻译到日语"))
+    }
+
+    @Test func completedResultAllowsCopyAndReplace() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["你好"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "你好"))
+        #expect(fixture.controller.canCopy)
+        #expect(fixture.controller.canReplace)
+        #expect(fixture.controller.canCopyOrReplace)
+    }
+
+    @Test func stoppedPartialAllowsCopyButBlocksBlindReplacement() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.snapshot(text: "你", reasoning: nil)],
+                terminal: .hold
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForFirstChunk()
+        let received = await waitUntil { fixture.controller.currentResultText == "你" }
+        #expect(received)
+
+        fixture.controller.stopStreaming()
+        #expect(fixture.controller.phase == .stopped(partialText: "你"))
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+        #expect(!fixture.controller.canCopyOrReplace)
+    }
+
+    @Test func failedPartialAllowsCopyButBlocksBlindReplacement() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.snapshot(text: "你", reasoning: nil)],
+                terminal: .failNetwork
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let failed = await waitUntil {
+            if case .failed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(failed)
+        #expect(fixture.controller.phase == .failed(failure: .network, partialText: "你"))
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+        #expect(!fixture.controller.canCopyOrReplace)
+    }
+
+    @Test func streamingPartialBlocksReplacement() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.snapshot(text: "你", reasoning: nil)],
+                terminal: .hold
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForFirstChunk()
+        let received = await waitUntil { fixture.controller.currentResultText == "你" }
+        #expect(received)
+        #expect(fixture.controller.isStreaming)
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+        #expect(!fixture.controller.canCopyOrReplace)
+    }
+
+    @Test func languagePresetAndStyleSelectionsPersistAndRestoreInNewController() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+
+        let zhEnPreset = try #require(
+            TranslationQuickPreset.builtInPresets.first { $0.id == "zh-en" }
+        )
+        fixture.controller.applyPreset(zhEnPreset)
+        await fixture.engine.waitForRequestCount(2)
+        #expect(fixture.controller.activeQuickPresetID == "zh-en")
+
+        fixture.controller.selectSourceLanguage(.language(.ja))
+        await fixture.engine.waitForRequestCount(3)
+        fixture.controller.selectTargetLanguage(.language(.fr))
+        await fixture.engine.waitForRequestCount(4)
+        fixture.controller.swapLanguages()
+        await fixture.engine.waitForRequestCount(5)
+        fixture.controller.selectStyleMode(.polish)
+        await fixture.engine.waitForRequestCount(6)
+
+        let stored = try #require(fixture.preferencesStore.read())
+        #expect(stored.source == .language(.fr))
+        #expect(stored.target == .language(.ja))
+        #expect(stored.style == .polish)
+
+        let restoredController = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine
+        )
+        await restoredController.loadAndStart(initialText: "Bonjour")
+        #expect(restoredController.sourceLanguage == .language(.fr))
+        #expect(restoredController.targetLanguage == .language(.ja))
+        #expect(restoredController.styleMode == .polish)
+
+        await fixture.engine.waitForRequestCount(7)
+        let requests = await fixture.engine.recordedRequests
+        let restoredRequest = try #require(requests.last)
+        #expect(restoredRequest.instructions.contains("源语言：French（法语）"))
+        #expect(restoredRequest.instructions.contains("目标语言/任务：将最终结果翻译或表达为 Japanese（日语）"))
+        #expect(restoredRequest.instructions.contains("风格模式：\(TranslationStyleMode.polish.promptRule)"))
+    }
+
     @Test func reportsMissingConfigurationWhenStoreEmpty() async {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("TranslationEmptyTest-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = SharedTranslationConfigurationStore(directoryURL: dir)
-        let engine = StubTranslationEngine { _, _ in [] }
-        let controller = TranslationSessionController(configStore: store, secrets: MemorySecretStore(), engine: engine)
+        let engine = StubTranslationEngine { _, _ in .completing([]) }
+        let controller = TranslationSessionController(
+            configStore: store,
+            preferencesStore: MemoryTranslationPreferencesStore(),
+            secrets: MemorySecretStore(),
+            engine: engine
+        )
 
         await controller.loadAndStart(initialText: "hello")
         #expect(controller.phase == .unconfigured(.missingConfiguration))
@@ -158,6 +519,7 @@ private final class RecordingTranslationConfigurationStore: TranslationSharedCon
     private let backing: SharedTranslationConfigurationStore
     private let lock = NSLock()
     private var recordedWrites: [TranslationSharedConfiguration] = []
+    private var recordedClearCount = 0
 
     init(backing: SharedTranslationConfigurationStore) {
         self.backing = backing
@@ -165,6 +527,10 @@ private final class RecordingTranslationConfigurationStore: TranslationSharedCon
 
     var writes: [TranslationSharedConfiguration] {
         lock.withLock { recordedWrites }
+    }
+
+    var clearCount: Int {
+        lock.withLock { recordedClearCount }
     }
 
     func read() -> TranslationSharedConfiguration? {
@@ -178,6 +544,17 @@ private final class RecordingTranslationConfigurationStore: TranslationSharedCon
 
     func clear() throws {
         try backing.clear()
+        lock.withLock { recordedClearCount += 1 }
+    }
+}
+
+private struct GatedModelCatalog: ChatModelCatalog {
+    let gate: TestGate
+    let availableModels: [CPAModel]
+
+    func models() async throws -> [CPAModel] {
+        await gate.enter()
+        return availableModels
     }
 }
 
@@ -187,6 +564,7 @@ private struct TranslationSyncFixture {
     let session: CPAQuotaSession
     let chat: ChatWorkspaceModel
     let configStore: RecordingTranslationConfigurationStore
+    let secrets: MemorySecretStore
 }
 
 @Suite("Translation configuration synchronization")
@@ -196,29 +574,49 @@ struct TranslationConfigurationSyncTests {
         settings: ChatSettings,
         rememberInKeychain: Bool,
         models: [CPAModel] = [CPAModel(id: "test-model")],
-        seedPreexistingConfig: Bool = false
+        seedPreexistingConfig: Bool = false,
+        preexistingConfigServer: CPAServer? = nil,
+        preexistingModelID: String = "stale-model",
+        modelCatalogError: CPAError? = nil,
+        modelCatalogGate: TestGate? = nil,
+        seedClientKey: Bool = true,
+        serverAddress: String = "https://translation-sync.example"
     ) async throws -> TranslationSyncFixture {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("TranslationSyncTest-\(UUID().uuidString)", isDirectory: true)
         let sharedConfigStore = SharedTranslationConfigurationStore(directoryURL: dir)
         let configStore = RecordingTranslationConfigurationStore(backing: sharedConfigStore)
-        let server = try CPAServer(baseURL: "https://translation-sync.example")
+        let server = try CPAServer(baseURL: serverAddress)
         if seedPreexistingConfig {
-            let stale = try TranslationSharedConfiguration(server: server, modelID: "stale-model")
+            let stale = try TranslationSharedConfiguration(
+                server: preexistingConfigServer ?? server,
+                modelID: preexistingModelID
+            )
             try sharedConfigStore.write(stale)
         }
 
         let persistence = ChatMemoryPersistence()
         try await persistence.saveSettings(settings)
         let secrets = MemorySecretStore()
-        try await secrets.saveSecret(
-            #"{"v":1,"key":"test-client-key-0001","manual":true}"#,
-            account: ChatSecrets.clientAPIKeyAccount(for: server)
-        )
+        if seedClientKey {
+            try await secrets.saveSecret(
+                #"{"v":1,"key":"test-client-key-0001","manual":true}"#,
+                account: ChatSecrets.clientAPIKeyAccount(for: server)
+            )
+        }
+
+        let catalog: any ChatModelCatalog
+        if let modelCatalogGate {
+            catalog = GatedModelCatalog(gate: modelCatalogGate, availableModels: models)
+        } else if let modelCatalogError {
+            catalog = FakeModelCatalog(result: .failure(modelCatalogError))
+        } else {
+            catalog = FakeModelCatalog(result: .success(models))
+        }
         let chat = ChatWorkspaceModel(
             persistence: persistence,
             secrets: secrets,
-            modelCatalog: { _, _ in FakeModelCatalog(result: .success(models)) }
+            modelCatalog: { _, _ in catalog }
         )
         let transport = try ScenarioTransport(accounts: [FixtureAccount("a")])
         let session = CPAQuotaSession(
@@ -240,7 +638,8 @@ struct TranslationConfigurationSyncTests {
             server: server,
             session: session,
             chat: chat,
-            configStore: configStore
+            configStore: configStore,
+            secrets: secrets
         )
     }
 
@@ -319,5 +718,358 @@ struct TranslationConfigurationSyncTests {
         #expect(!fixture.chat.persistsKey)
         #expect(fixture.configStore.writes.isEmpty)
         #expect(fixture.configStore.read() == nil)
+    }
+
+    @Test func missingClientKeyClearsSharedConfigAndReportsBlockingReason() async throws {
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            seedPreexistingConfig: true,
+            seedClientKey: false
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let missing = await waitUntil {
+            fixture.chat.isLoaded
+                && fixture.chat.credentialState == .missingKey
+                && fixture.configStore.read() == nil
+        }
+        #expect(missing)
+        #expect(fixture.configStore.writes.isEmpty)
+
+        let readiness = fixture.session.systemTranslationReadiness
+        #expect(!readiness.isReady)
+        #expect(!readiness.isAPIKeyReady)
+        #expect(readiness.blockingReason == "尚未选择客户端 API Key。")
+    }
+
+    @Test func forgetCurrentConnectionClearsSharedConfig() async throws {
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let synced = await waitUntil {
+            fixture.configStore.read()?.server == fixture.server
+        }
+        #expect(synced)
+
+        await fixture.session.forgetCurrentConnection()
+        let cleared = await waitUntil {
+            fixture.configStore.read() == nil
+        }
+        #expect(cleared)
+        #expect(fixture.session.currentServer == nil)
+        #expect(fixture.session.authState == .unconfigured)
+    }
+
+    @Test func coldStartModelLoadingPreservesValidSameServerSharedConfig() async throws {
+        let gate = TestGate()
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            seedPreexistingConfig: true,
+            modelCatalogGate: gate
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let loading = await waitUntil {
+            fixture.chat.modelListState == .loading
+        }
+        #expect(loading)
+        #expect(fixture.configStore.read()?.server == fixture.server)
+        #expect(fixture.configStore.read()?.modelID == "stale-model")
+
+        await gate.open()
+        let synced = await waitUntil {
+            fixture.configStore.read()?.modelID == "test-model"
+        }
+        #expect(synced)
+    }
+
+    @Test func coldStartUnbindPreservesValidSameServerSharedConfig() async throws {
+        let gate = TestGate()
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            seedPreexistingConfig: true,
+            modelCatalogGate: gate
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let loading = await waitUntil {
+            fixture.chat.modelListState == .loading
+        }
+        #expect(loading)
+        #expect(fixture.configStore.read()?.server == fixture.server)
+        #expect(fixture.configStore.read()?.modelID == "stale-model")
+
+        fixture.chat.unbind()
+        #expect(fixture.configStore.read()?.server == fixture.server)
+        #expect(fixture.configStore.read()?.modelID == "stale-model")
+
+        await gate.open()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(fixture.chat.modelListState == .idle)
+        #expect(fixture.configStore.read()?.server == fixture.server)
+        #expect(fixture.configStore.read()?.modelID == "stale-model")
+    }
+
+    @Test func transientModelCatalogFailurePreservesValidSameServerSharedConfig() async throws {
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            seedPreexistingConfig: true,
+            preexistingModelID: "test-model",
+            modelCatalogError: CPAError(.network)
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let failed = await waitUntil {
+            if case .failed = fixture.chat.modelListState {
+                return fixture.configStore.read()?.modelID == "test-model"
+            }
+            return false
+        }
+        #expect(failed)
+        #expect(fixture.configStore.read()?.server == fixture.server)
+
+        let readiness = fixture.session.systemTranslationReadiness
+        #expect(readiness.isReady)
+        #expect(readiness.blockingReason == nil)
+        #expect(readiness.effectiveModelID == "test-model")
+    }
+
+    @Test func differentServerWithUnloadedModelsClearsStaleSharedConfig() async throws {
+        let oldServer = try CPAServer(baseURL: "https://old-translation-sync.example")
+        let gate = TestGate()
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            seedPreexistingConfig: true,
+            preexistingConfigServer: oldServer,
+            modelCatalogGate: gate,
+            serverAddress: "https://new-translation-sync.example"
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let loading = await waitUntil {
+            fixture.chat.modelListState == .loading
+        }
+        #expect(loading)
+        #expect(fixture.configStore.read() == nil)
+
+        await gate.open()
+        let synced = await waitUntil {
+            fixture.configStore.read()?.server == fixture.server
+                && fixture.configStore.read()?.modelID == "test-model"
+        }
+        #expect(synced)
+    }
+}
+
+private struct TranslationReadinessHarness {
+    let directory: URL
+    let server: CPAServer
+    let chat: ChatWorkspaceModel
+    let session: CPAQuotaSession
+    let configStore: SharedTranslationConfigurationStore
+
+    @MainActor
+    func markReady(modelID: String = "test-model") throws {
+        chat.isLoaded = true
+        chat.settingsLoadFailed = false
+        chat.server = server
+        chat.persistsKey = true
+        chat.credentialState = .ready(hint: "••••0001", isManual: true)
+        chat.models = [CPAModel(id: modelID, ownedBy: "fixture-owner")]
+        chat.modelListState = .loaded
+        chat.settings = ChatSettings(translationEnabled: true)
+        let config = try TranslationSharedConfiguration(
+            server: server,
+            modelID: modelID,
+            modelOwnedBy: "fixture-owner"
+        )
+        try configStore.write(config)
+    }
+
+    @MainActor
+    func setSystemTranslationEnabled(_ enabled: Bool) {
+        var settings = chat.settings
+        settings.isSystemTranslationEnabled = enabled
+        chat.settings = settings
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+@MainActor
+private func makeTranslationReadinessHarness(
+    savedServerIdentifier: String? = nil
+) throws -> TranslationReadinessHarness {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("TranslationReadinessTest-\(UUID().uuidString)", isDirectory: true)
+    let store = SharedTranslationConfigurationStore(directoryURL: dir)
+    let server = try CPAServer(baseURL: "https://translation-readiness.example")
+    let chat = ChatWorkspaceModel(
+        persistence: ChatMemoryPersistence(),
+        secrets: MemorySecretStore()
+    )
+    let preferences = MemoryPreferencesStore(serverIdentifier: savedServerIdentifier)
+    let session = CPAQuotaSession(
+        credentialStore: MemoryCredentialStore(),
+        preferences: preferences,
+        chatWorkspace: chat,
+        translationConfigStore: store
+    )
+    return TranslationReadinessHarness(
+        directory: dir,
+        server: server,
+        chat: chat,
+        session: session,
+        configStore: store
+    )
+}
+
+@Suite("System translation readiness")
+@MainActor
+struct SystemTranslationReadinessTests {
+    @Test func readinessReportsReadyWhenConfigurationIsSyncedForCurrentServer() throws {
+        let harness = try makeTranslationReadinessHarness()
+        defer { harness.cleanup() }
+        try harness.markReady()
+
+        let readiness = harness.session.systemTranslationReadiness
+        #expect(readiness.isEnabled)
+        #expect(readiness.isConnectionRemembered)
+        #expect(readiness.isAPIKeyReady)
+        #expect(readiness.isModelReady)
+        #expect(readiness.effectiveModelID == "test-model")
+        #expect(!readiness.isCustomModelFallbackActive)
+        #expect(readiness.syncedAt != nil)
+        #expect(readiness.isSyncedForCurrentServer)
+        #expect(readiness.isReady)
+        #expect(readiness.blockingReason == nil)
+    }
+
+    @Test func readinessReportsEachBlockingStateInPriorityOrder() throws {
+        let harness = try makeTranslationReadinessHarness()
+        defer { harness.cleanup() }
+        try harness.markReady()
+
+        harness.chat.isLoaded = false
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "正在读取对话设置。")
+        harness.chat.isLoaded = true
+
+        harness.chat.settingsLoadFailed = true
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "对话设置读取失败，无法确认翻译偏好。")
+        harness.chat.settingsLoadFailed = false
+
+        harness.setSystemTranslationEnabled(false)
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "系统翻译共享已关闭。")
+        harness.setSystemTranslationEnabled(true)
+
+        harness.chat.server = nil
+        harness.chat.credentialState = .unbound
+        harness.chat.modelListState = .idle
+        harness.chat.models = []
+        try harness.configStore.clear()
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "尚未连接并记住 CPA 服务。")
+
+        harness.chat.server = harness.server
+        harness.chat.persistsKey = false
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "当前连接未记住，无法共享客户端 API Key。")
+        harness.chat.persistsKey = true
+
+        harness.chat.credentialState = .missingKey
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "尚未选择客户端 API Key。")
+        harness.chat.credentialState = .loading
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "正在检查客户端 API Key。")
+        harness.chat.credentialState = .failed(CPAError(.secureStorageFailure))
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "客户端 API Key 读取失败。")
+
+        harness.chat.credentialState = .ready(hint: "••••0001", isManual: true)
+        try harness.configStore.clear()
+        harness.chat.models = []
+        harness.chat.modelListState = .loading
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "正在读取可用模型。")
+        harness.chat.modelListState = .failed(.network)
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "模型列表读取失败，且没有当前服务器的已同步配置。")
+        harness.chat.modelListState = .idle
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "可用翻译模型尚未就绪。")
+
+        harness.chat.models = [CPAModel(id: "test-model")]
+        harness.chat.modelListState = .loaded
+        #expect(harness.session.systemTranslationReadiness.blockingReason == "翻译配置尚未同步到系统扩展。")
+
+        try harness.markReady()
+        #expect(harness.session.systemTranslationReadiness.isReady)
+        #expect(harness.session.systemTranslationReadiness.blockingReason == nil)
+    }
+
+    @Test func readinessReportsRestoringSavedConnection() throws {
+        let server = try CPAServer(baseURL: "https://translation-readiness.example")
+        let harness = try makeTranslationReadinessHarness(savedServerIdentifier: server.identifier)
+        defer { harness.cleanup() }
+
+        harness.chat.isLoaded = true
+        harness.chat.settingsLoadFailed = false
+        let readiness = harness.session.systemTranslationReadiness
+        #expect(!readiness.isReady)
+        #expect(readiness.blockingReason == "正在恢复已保存的连接。")
+    }
+}
+
+@Suite("Per-server translation model selection")
+@MainActor
+struct TranslationModelSelectionTests {
+    @Test func settingsIsolateTranslationModelsPerServerAndDecodeLegacyFallback() throws {
+        var settings = ChatSettings()
+        settings.setTranslationModelID("legacy-model", for: nil)
+        settings.setTranslationModelID("model-a", for: "server-a")
+        settings.setTranslationModelID("model-b", for: "server-b")
+
+        #expect(settings.configuredTranslationModelID(for: "server-a") == "model-a")
+        #expect(settings.configuredTranslationModelID(for: "server-b") == "model-b")
+        #expect(settings.configuredTranslationModelID(for: "server-c") == "legacy-model")
+        #expect(settings.translationModelIDsByServer == ["server-a": "model-a", "server-b": "model-b"])
+
+        let legacyJSON = #"{"globalInstructions":"","isMemoryEnabled":true,"notifiesOnBackgroundCompletion":true,"generatesTitles":true,"translationEnabled":true,"translationModelID":"legacy-model"}"#
+        let decoded = try JSONDecoder().decode(ChatSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.translationModelID == "legacy-model")
+        #expect(decoded.translationModelIDsByServer == nil)
+        #expect(decoded.configuredTranslationModelID(for: "server-a") == "legacy-model")
+    }
+
+    @Test func unavailableCustomTranslationModelIsFlaggedAndFallsBackToDefaultModel() throws {
+        let server = try CPAServer(baseURL: "https://translation-model.example")
+        let chat = ChatWorkspaceModel(
+            persistence: ChatMemoryPersistence(),
+            secrets: MemorySecretStore()
+        )
+        chat.server = server
+        chat.models = [
+            CPAModel(id: "fallback-model", ownedBy: "fallback-owner"),
+            CPAModel(id: "other-model", ownedBy: "other-owner")
+        ]
+        chat.modelListState = .loaded
+        chat.settings = ChatSettings(
+            translationEnabled: true,
+            translationModelIDsByServer: [server.identifier: "missing-model"]
+        )
+
+        #expect(chat.configuredTranslationModelID == "missing-model")
+        #expect(chat.isCustomTranslationModelUnavailable)
+        #expect(chat.resolvedTranslationModel?.id == "fallback-model")
+
+        var updatedSettings = chat.settings
+        updatedSettings.setTranslationModelID("other-model", for: server.identifier)
+        chat.settings = updatedSettings
+        #expect(chat.configuredTranslationModelID == "other-model")
+        #expect(!chat.isCustomTranslationModelUnavailable)
+        #expect(chat.resolvedTranslationModel?.id == "other-model")
     }
 }

@@ -10,6 +10,7 @@ import UIKit
 /// Workspace-wide chat settings: credential, default model, system translation, rules, memory, skills, search and notifications.
 struct ChatSettingsView: View {
     @Bindable var chat: ChatWorkspaceModel
+    var session: CPAQuotaSession? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.brandPalette) private var palette
     @State private var manualKeyDraft = ""
@@ -22,6 +23,8 @@ struct ChatSettingsView: View {
     @State private var isConfirmingDeleteAll = false
     @State private var isDeletingAll = false
     @State private var deleteAllFailed = false
+    @State private var savedTranslationPreferences: TranslationUserPreferences? = SharedTranslationPreferencesStore().read()
+    @State private var isPresentingTranslationSandbox = false
 
     var body: some View {
         Form {
@@ -176,6 +179,25 @@ struct ChatSettingsView: View {
             manualKeyDraft = ""
             manualKeyRejected = false
         }
+        .onAppear {
+            refreshSavedTranslationPreferences()
+        }
+        .onChange(of: isPresentingTranslationSandbox) { _, presented in
+            if !presented {
+                refreshSavedTranslationPreferences()
+            }
+        }
+        .sheet(isPresented: $isPresentingTranslationSandbox) {
+            NavigationStack {
+                InAppTranslationSandboxSheet(
+                    configStore: session?.sharedTranslationConfigStore ?? SharedTranslationConfigurationStore(),
+                    readiness: session?.systemTranslationReadiness
+                )
+            }
+            .brandPaletteEnvironment()
+            .tint(palette.actionTint)
+            .presentationDragIndicator(.visible)
+        }
     }
 
     // MARK: System Translation
@@ -185,9 +207,23 @@ struct ChatSettingsView: View {
         Section {
             Toggle("启用系统翻译共享", isOn: $chat.settings.isSystemTranslationEnabled)
 
+            if let readiness = session?.systemTranslationReadiness {
+                systemTranslationReadinessBlock(readiness, palette: palette)
+            }
+
             if chat.settings.isSystemTranslationEnabled {
-                Picker("翻译模型", selection: $chat.settings.translationModelID) {
+                Picker(
+                    "翻译模型",
+                    selection: Binding(
+                        get: { chat.configuredTranslationModelID },
+                        set: { chat.setTranslationModelID($0) }
+                    )
+                ) {
                     Text("跟随 AI 对话默认模型").tag(String?.none)
+                    if let custom = chat.configuredTranslationModelID,
+                       !chat.models.contains(where: { $0.id == custom }) {
+                        Text("\(custom)（当前服务不可用，将回退默认）").tag(Optional(custom))
+                    }
                     ForEach(chat.models) { model in
                         Text(model.id).tag(Optional(model.id))
                     }
@@ -197,6 +233,25 @@ struct ChatSettingsView: View {
                 #else
                 .pickerStyle(.menu)
                 #endif
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("默认语言与风格")
+                            .foregroundStyle(palette.textPrimary)
+                        Text(savedTranslationPreferenceSummary)
+                            .font(.caption)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button("恢复默认") {
+                        resetSavedTranslationPreferences()
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(hasCustomTranslationPreferences ? palette.actionTint : palette.textMuted)
+                    .buttonStyle(.borderless)
+                    .disabled(!hasCustomTranslationPreferences)
+                }
+                .padding(.vertical, 2)
 
                 NavigationLink {
                     ChatTextEditorView(
@@ -212,7 +267,7 @@ struct ChatSettingsView: View {
                                     trimmed.isEmpty || trimmed == TranslationPromptBuilder.defaultBaseInstruction ? nil : trimmed
                             }
                         ),
-                        footer: "未在弹窗中附加 //指令 时使用此基础要求；若用户在原文末尾输入如「hello //翻译到日语」，将优先执行 // 后的自定义要求。"
+                        footer: "当系统翻译小窗使用「自动检测 → 中⇄英智能 · 标准」且未填写附加要求时，将使用此基础规则；若在小窗内切换了具体语言、风格模式或输入了附加要求，将优先遵循小窗选择。"
                     )
                 } label: {
                     LabeledContent(
@@ -221,10 +276,17 @@ struct ChatSettingsView: View {
                     )
                 }
 
+                Button {
+                    isPresentingTranslationSandbox = true
+                } label: {
+                    Label("立即试翻（验证扩展配置）", systemImage: "sparkles")
+                        .frame(minHeight: 44)
+                }
+
                 #if os(iOS)
                 if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                     Link(destination: settingsURL) {
-                        Label("前往系统设置切换默认翻译 App", systemImage: "globe")
+                        Label("打开 CPA Quota 系统设置", systemImage: "gear")
                             .frame(minHeight: 44)
                     }
                 }
@@ -233,9 +295,163 @@ struct ChatSettingsView: View {
         } header: {
             Text("系统翻译（iOS 18.4+）")
         } footer: {
-            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥）。在系统「设置 › App › 翻译 › 默认翻译 App」选择 CPA Quota 后，选中文本点“翻译”即可直接呼出，并支持点击原文打断编辑或追加 //自定义要求。")
+            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥，且系统翻译自动关闭推理模式以提速）。前往系统「设置 › App › 默认 App › 翻译」选择 CPA Quota 后，在任意 App 选中文本点「翻译」即可呼出，小窗内支持 22 种语言切换、快捷预设与朗读。")
         }
         .listRowBackground(palette.contentSurface)
+    }
+
+    @available(iOS 18.4, *)
+    private func systemTranslationReadinessBlock(
+        _ readiness: CPAQuotaSession.SystemTranslationReadiness,
+        palette: BrandPalette
+    ) -> some View {
+        let badgeColor: Color = readiness.isReady
+            ? palette.statusOK
+            : (readiness.isEnabled ? palette.statusError : palette.statusWarn)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("扩展就绪诊断")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.textPrimary)
+                Spacer(minLength: 6)
+                Label(
+                    readiness.isReady ? "已就绪" : "尚未就绪",
+                    systemImage: readiness.isReady ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(badgeColor)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(badgeColor.opacity(palette.isDark ? 0.18 : 0.12), in: Capsule())
+            }
+
+            if let blockingReason = readiness.blockingReason, !blockingReason.isEmpty {
+                Text(blockingReason)
+                    .font(.footnote)
+                    .foregroundStyle(badgeColor)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                readinessStatusRow(
+                    title: "连接已记住",
+                    isOK: readiness.isConnectionRemembered,
+                    detail: readiness.isConnectionRemembered ? "已记住" : "未记住",
+                    palette: palette
+                )
+
+                readinessStatusRow(
+                    title: "客户端 API Key",
+                    isOK: readiness.isAPIKeyReady,
+                    detail: readiness.isAPIKeyReady ? "已就绪" : "未就绪",
+                    palette: palette
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    readinessStatusRow(
+                        title: "当前生效翻译模型",
+                        isOK: readiness.isModelReady,
+                        detail: readiness.effectiveModelID ?? "未解析",
+                        monospacedDetail: readiness.effectiveModelID != nil,
+                        palette: palette
+                    )
+                    if readiness.isCustomModelFallbackActive {
+                        Text("已选自定义翻译模型在当前服务不可用，已回退默认模型。")
+                            .font(.caption)
+                            .foregroundStyle(palette.statusWarn)
+                            .padding(.leading, 22)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: readiness.isSyncedForCurrentServer ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(readiness.isSyncedForCurrentServer ? palette.statusOK : palette.statusWarn)
+                        .accessibilityHidden(true)
+                    Text("配置已同步至系统扩展")
+                        .font(.footnote)
+                        .foregroundStyle(palette.textSecondary)
+                    Spacer(minLength: 8)
+                    if readiness.isSyncedForCurrentServer {
+                        if let syncedAt = readiness.syncedAt {
+                            HStack(spacing: 4) {
+                                Text("已同步")
+                                Text("·")
+                                Text(syncedAt, format: .relative(presentation: .named))
+                            }
+                            .font(.caption)
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                        } else {
+                            Text("已同步")
+                                .font(.caption)
+                                .foregroundStyle(palette.textMuted)
+                        }
+                    } else {
+                        Text("未同步")
+                            .font(.caption)
+                            .foregroundStyle(palette.statusWarn)
+                    }
+                }
+            }
+            .padding(.top, 2)
+
+            #if os(iOS)
+            if !CPAQuotaSharedStorage.hasResolvedSharedKeychainGroup() {
+                Label(
+                    "当前为未签名或模拟器构建，系统无法在主应用与翻译扩展间共享钥匙串凭据。",
+                    systemImage: "info.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(palette.textMuted)
+                .padding(.top, 2)
+            }
+            #endif
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func readinessStatusRow(
+        title: String,
+        isOK: Bool,
+        detail: String,
+        monospacedDetail: Bool = false,
+        palette: BrandPalette
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: isOK ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(isOK ? palette.statusOK : palette.statusWarn)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.footnote)
+                .foregroundStyle(palette.textSecondary)
+            Spacer(minLength: 8)
+            Text(detail)
+                .font(monospacedDetail ? .caption.monospaced() : .caption)
+                .foregroundStyle(isOK ? palette.textMuted : palette.statusWarn)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
+    private var savedTranslationPreferenceSummary: String {
+        let prefs = savedTranslationPreferences ?? .default
+        return "\(prefs.source.displayName) → \(prefs.target.displayName) · \(prefs.style.shortName)"
+    }
+
+    private var hasCustomTranslationPreferences: Bool {
+        guard let prefs = savedTranslationPreferences else { return false }
+        return prefs.source != .auto || prefs.target != .smartZhEn || prefs.style != .standard
+    }
+
+    private func refreshSavedTranslationPreferences() {
+        savedTranslationPreferences = SharedTranslationPreferencesStore().read()
+    }
+
+    private func resetSavedTranslationPreferences() {
+        try? SharedTranslationPreferencesStore().clear()
+        savedTranslationPreferences = nil
     }
 
     // MARK: Credential
@@ -528,6 +744,549 @@ struct ChatTextEditorView: View {
             if text != draftText {
                 text = draftText
             }
+        }
+    }
+}
+
+/// Interactive in-app sandbox that exercises the exact `TranslationSessionController`
+/// pipeline, shared configuration store, and saved preferences used by the iOS extension.
+private struct InAppTranslationSandboxSheet: View {
+    private static let sampleText = "Hello! Let's verify CPA Quota translation. // keep comment intact"
+
+    let readiness: CPAQuotaSession.SystemTranslationReadiness?
+    @State private var controller: TranslationSessionController
+    @State private var copiedRecently = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.brandPalette) private var palette
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    init(
+        configStore: any TranslationSharedConfigurationStore,
+        readiness: CPAQuotaSession.SystemTranslationReadiness?
+    ) {
+        self.readiness = readiness
+        _controller = State(initialValue: TranslationSessionController(
+            configStore: configStore,
+            preferencesStore: SharedTranslationPreferencesStore()
+        ))
+    }
+
+    var body: some View {
+        ZStack {
+            BrandCanvasBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    readinessBanner
+                    languageAndPresetControls
+                    sourceCard
+                    resultCard
+                }
+                .padding(16)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            actionBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(palette.canvasBase.opacity(0.95))
+        }
+        .navigationTitle("系统翻译试翻")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成") {
+                    controller.stopStreaming()
+                    dismiss()
+                }
+            }
+        }
+        .task {
+            await controller.loadAndStart(initialText: Self.sampleText)
+        }
+        .onDisappear {
+            controller.stopStreaming()
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+    }
+
+    @ViewBuilder
+    private var readinessBanner: some View {
+        if let readiness {
+            let color: Color = readiness.isReady ? palette.statusOK : palette.statusWarn
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: readiness.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(readiness.isReady ? "扩展配置已就绪" : "扩展配置尚未就绪")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(color)
+                    if let reason = readiness.blockingReason, !reason.isEmpty {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(palette.textSecondary)
+                    } else if let modelID = controller.configuration?.modelID ?? readiness.effectiveModelID {
+                        Text("当前翻译模型：\(modelID)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(12)
+            .quotaContentSurface(cornerRadius: 16)
+        }
+    }
+
+    private var languageAndPresetControls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Menu {
+                    Button {
+                        controller.selectSourceLanguage(.auto)
+                    } label: {
+                        menuSelectionLabel("自动检测", selected: controller.sourceLanguage == .auto)
+                    }
+                    Divider()
+                    ForEach(TranslationLanguage.Region.allCases) { region in
+                        Section(region.displayName) {
+                            ForEach(region.languages) { language in
+                                Button {
+                                    controller.selectSourceLanguage(.language(language))
+                                } label: {
+                                    menuSelectionLabel(
+                                        language.displayName,
+                                        selected: controller.sourceLanguage == .language(language)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    languagePillLabel(controller.sourceLanguage.displayName)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
+
+                Button {
+                    controller.swapLanguages()
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .background(palette.insetSurface, in: Circle())
+                        .frame(minWidth: 38, minHeight: 38)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("交换源语言与目标语言")
+
+                Menu {
+                    Button {
+                        controller.selectTargetLanguage(.smartZhEn)
+                    } label: {
+                        menuSelectionLabel("中⇄英智能", selected: controller.targetLanguage == .smartZhEn)
+                    }
+                    Divider()
+                    ForEach(TranslationLanguage.Region.allCases) { region in
+                        Section(region.displayName) {
+                            ForEach(region.languages) { language in
+                                Button {
+                                    controller.selectTargetLanguage(.language(language))
+                                } label: {
+                                    menuSelectionLabel(
+                                        language.displayName,
+                                        selected: controller.targetLanguage == .language(language)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    languagePillLabel(controller.targetLanguage.displayName)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
+
+                Spacer(minLength: 2)
+
+                let isCustomStyle = controller.styleMode != .standard
+                Menu {
+                    ForEach(TranslationStyleMode.allCases) { mode in
+                        Button {
+                            controller.selectStyleMode(mode)
+                        } label: {
+                            menuSelectionLabel(
+                                mode.displayName,
+                                symbol: mode.symbolName,
+                                selected: controller.styleMode == mode
+                            )
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: controller.styleMode.symbolName)
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                        Text(controller.styleMode.shortName)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(isCustomStyle ? palette.actionTint : palette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 36)
+                    .background(isCustomStyle ? palette.accentSoft : palette.contentSurface, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                isCustomStyle ? palette.accent.opacity(0.6) : palette.trackBackground,
+                                lineWidth: isCustomStyle ? 1 : 0.75
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(TranslationQuickPreset.builtInPresets) { preset in
+                        let isActive = controller.activeQuickPresetID == preset.id
+                        Button {
+                            controller.applyPreset(preset)
+                        } label: {
+                            Text(preset.title)
+                                .font(.caption.weight(isActive ? .semibold : .medium))
+                                .foregroundStyle(isActive ? palette.actionTint : palette.textSecondary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 30)
+                                .background(
+                                    isActive ? palette.accentSoft : palette.contentSurface,
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            isActive ? palette.accent.opacity(0.65) : palette.trackBackground,
+                                            lineWidth: isActive ? 1 : 0.75
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+        }
+    }
+
+    private var sourceCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("试翻原文")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.textMuted)
+
+            Divider()
+                .overlay(palette.trackBackground)
+
+            TextField("输入要试翻的原文", text: $controller.sourceText, axis: .vertical)
+                .font(.body)
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(2...6)
+
+            Divider()
+                .overlay(palette.trackBackground)
+
+            HStack(spacing: 8) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption)
+                    .foregroundStyle(palette.textMuted)
+                    .accessibilityHidden(true)
+                TextField(
+                    "附加要求（可选，如：保留专业术语、更口语）",
+                    text: $controller.customInstruction
+                )
+                .font(.subheadline)
+                .foregroundStyle(palette.textPrimary)
+                .submitLabel(.send)
+                .onSubmit {
+                    controller.submitCurrentTranslation()
+                }
+                if !controller.customInstruction.isEmpty {
+                    Button {
+                        controller.customInstruction = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(palette.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清空附加要求")
+                }
+            }
+        }
+        .padding(14)
+        .quotaContentSurface(cornerRadius: 18)
+    }
+
+    private var resultCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("试翻译文")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.textMuted)
+
+                if controller.styleMode != .standard {
+                    Text(controller.styleMode.displayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.actionTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(palette.accentSoft, in: Capsule())
+                }
+
+                Spacer()
+                sandboxStatusBadge
+            }
+
+            Divider()
+                .overlay(palette.trackBackground)
+
+            if case .unconfigured(let reason) = controller.phase {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "key.slash")
+                        .font(.footnote)
+                        .foregroundStyle(palette.statusWarn)
+                        .accessibilityHidden(true)
+                    Text(unconfiguredMessage(reason))
+                        .font(.footnote)
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 4)
+            } else {
+                if !controller.currentResultText.isEmpty {
+                    Text(controller.currentResultText)
+                        .font(.body)
+                        .foregroundStyle(palette.textPrimary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if controller.isStreaming {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(controller.isThinkingOnly ? "模型正在思考，等待输出译文…" : "正在请求 CPA 模型…")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                } else if case .idle = controller.phase {
+                    Text("输入原文后点击下方「开始试翻」。")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if case .failed(let failure, _) = controller.phase {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(palette.statusError)
+                            .accessibilityHidden(true)
+                        Text(failureMessage(failure))
+                            .font(.footnote)
+                            .foregroundStyle(palette.statusError)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(10)
+                    .background(
+                        palette.statusError.opacity(palette.isDark ? 0.16 : 0.10),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 130, alignment: .topLeading)
+        .quotaContentSurface(cornerRadius: 18)
+    }
+
+    private var actionBar: some View {
+        NativeGlassActionGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                if controller.isStreaming {
+                    Button {
+                        controller.stopStreaming()
+                    } label: {
+                        Text("停止生成")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .quotaSecondaryButtonStyle()
+                } else {
+                    Button {
+                        copyResult()
+                    } label: {
+                        Text(copiedRecently ? "已复制" : "复制译文")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .quotaSecondaryButtonStyle()
+                    .disabled(!controller.canCopy)
+
+                    Button {
+                        if case .unconfigured = controller.phase {
+                            Task {
+                                await controller.loadAndStart(initialText: controller.sourceText)
+                            }
+                        } else {
+                            controller.submitCurrentTranslation()
+                        }
+                    } label: {
+                        Text(primaryActionTitle)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .quotaPrimaryButtonStyle()
+                    .disabled(!controller.hasSendableSource)
+                }
+            }
+        }
+    }
+
+    private var primaryActionTitle: String {
+        switch controller.phase {
+        case .failed: "重试"
+        case .stopped: "重新翻译"
+        case .completed: "重新试翻"
+        case .unconfigured: "重新检查并试翻"
+        case .idle, .streaming: "开始试翻"
+        }
+    }
+
+    @ViewBuilder
+    private var sandboxStatusBadge: some View {
+        switch controller.phase {
+        case .streaming:
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(palette.accent)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text(controller.isThinkingOnly ? "思考中…" : "流式生成中…")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(palette.actionTint)
+            }
+        case .completed:
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(palette.statusOK)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text("已完成")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.statusOK)
+            }
+        case .stopped:
+            Text("已中断")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.statusWarn)
+        case .failed:
+            Text("请求失败")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.statusError)
+        case .unconfigured:
+            Text("未就绪")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(palette.statusWarn)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    private func languagePillLabel(_ title: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(palette.textMuted)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 36)
+        .background(palette.contentSurface, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(
+                    contrast == .increased ? palette.textSecondary : palette.trackBackground,
+                    lineWidth: contrast == .increased ? 1 : 0.75
+                )
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func menuSelectionLabel(_ title: String, symbol: String? = nil, selected: Bool) -> some View {
+        if selected {
+            Label(title, systemImage: "checkmark")
+        } else if let symbol {
+            Label(title, systemImage: symbol)
+        } else {
+            Text(title)
+        }
+    }
+
+    private func copyResult() {
+        let text = controller.currentResultText
+        guard !text.isEmpty else { return }
+        ChatClipboard.copy(text)
+        copiedRecently = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedRecently = false
+        }
+    }
+
+    private func unconfiguredMessage(_ reason: TranslationSessionController.UnconfiguredReason) -> String {
+        switch reason {
+        case .missingConfiguration:
+            "尚未读取到已同步的系统翻译配置。请确认已连接并「记住」CPA 服务、启用系统翻译共享且模型列表已加载。"
+        case .missingAPIKey:
+            "未能从共享钥匙串读取客户端 API Key。请确认已选择客户端 API Key，且当前为支持钥匙串共享的签名构建。"
+        case .storageFailure:
+            "读取共享钥匙串失败，请解锁设备后重试。"
+        }
+    }
+
+    private func failureMessage(_ failure: ChatFailure) -> String {
+        switch failure {
+        case .missingAPIKey, .unauthorized: "API Key 无效或未授权，请检查对话设置。"
+        case .forbidden: "当前 API Key 无权访问该模型。"
+        case .modelUnavailable, .missingModel: "所选翻译模型不可用，请更换翻译模型。"
+        case .rateLimited: "上游触发限流，请稍后重试。"
+        case .timeout: "请求超时，请重试。"
+        case .network, .streamInterrupted: "网络连接中断，请重试。"
+        case .invalidResponse: "模型未返回有效译文，请重试或切换其他翻译模型。"
+        default: "翻译请求未能完成，请重试。"
         }
     }
 }
