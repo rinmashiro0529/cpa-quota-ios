@@ -782,7 +782,7 @@ private struct SandboxPillButtonStyle: ButtonStyle {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
                     isEnabled ? backgroundColor : backgroundColor.opacity(0.42),
                     in: Capsule()
@@ -882,7 +882,7 @@ private struct InAppTranslationSandboxSheet: View {
     }
 
     private var activeModelID: String? {
-        controller.configuration?.modelID ?? readiness?.effectiveModelID
+        controller.activeModelID ?? readiness?.effectiveModelID
     }
 
     private var isUnconfiguredPhase: Bool {
@@ -891,7 +891,7 @@ private struct InAppTranslationSandboxSheet: View {
     }
 
     private var shouldShowCardUtilityBar: Bool {
-        !controller.isStreaming && (controller.canCopy || controller.hasSendableEditedDraft)
+        !controller.isStreaming && (controller.canCopy || controller.hasSendableEditedDraft || activeModelID != nil)
     }
 
     // MARK: - Warning Banner (Only When Not Ready)
@@ -914,7 +914,7 @@ private struct InAppTranslationSandboxSheet: View {
             .padding(.vertical, 10)
             .background(
                 palette.statusWarn.opacity(palette.isDark ? 0.16 : 0.10),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
         }
     }
@@ -922,39 +922,26 @@ private struct InAppTranslationSandboxSheet: View {
     // MARK: - Top Control Row
 
     private var topControlRow: some View {
-        HStack(spacing: 8) {
-            languagePairCapsule
-            styleModeMenu
-        }
-    }
-
-    private var languagePairCapsule: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 6) {
             sourceLanguageMenu
 
             Button {
                 controller.swapLanguages()
             } label: {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(minWidth: 32, minHeight: 36)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 28, minHeight: 32)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("交换源语言与目标语言")
 
             targetLanguageMenu
-        }
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 36)
-        .background(palette.insetSurface, in: Capsule())
-        .overlay {
-            if contrast == .increased {
-                Capsule()
-                    .strokeBorder(palette.textSecondary, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
+
+            Spacer(minLength: 6)
+
+            styleModeMenu
         }
     }
 
@@ -985,7 +972,7 @@ private struct InAppTranslationSandboxSheet: View {
                 }
             }
         } label: {
-            languageMenuSegmentLabel(controller.sourceLanguage.displayName)
+            languageMenuLabel(controller.sourceLanguage.displayName)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
@@ -1018,7 +1005,7 @@ private struct InAppTranslationSandboxSheet: View {
                 }
             }
         } label: {
-            languageMenuSegmentLabel(controller.targetLanguage.displayName)
+            languageMenuLabel(controller.targetLanguage.displayName)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
@@ -1039,20 +1026,19 @@ private struct InAppTranslationSandboxSheet: View {
         }
     }
 
-    private func languageMenuSegmentLabel(_ title: String) -> some View {
+    private func languageMenuLabel(_ title: String) -> some View {
         HStack(spacing: 3) {
             Text(title)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(palette.textPrimary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Image(systemName: "chevron.down")
+                .minimumScaleFactor(0.78)
+            Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.textMuted)
+                .opacity(0.75)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 36)
+        .foregroundStyle(palette.actionTint)
+        .frame(minHeight: 32)
         .contentShape(Rectangle())
     }
 
@@ -1070,34 +1056,23 @@ private struct InAppTranslationSandboxSheet: View {
                     )
                 }
             }
-
-            if let modelID = activeModelID {
-                Section {
-                    Text("当前模型：\(modelID)")
-                }
-            }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: controller.styleMode.symbolName)
                     .font(.caption.weight(.medium))
                     .accessibilityHidden(true)
                 Text(controller.styleMode.shortName)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .opacity(0.7)
+                    .accessibilityHidden(true)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(isCustomStyle ? palette.actionTint : palette.textPrimary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
-            .background(isCustomStyle ? palette.accentSoft : palette.insetSurface, in: Capsule())
-            .overlay {
-                if contrast == .increased {
-                    Capsule()
-                        .strokeBorder(isCustomStyle ? palette.accent : palette.textSecondary, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Capsule())
+            .foregroundStyle(isCustomStyle ? palette.actionTint : Color.secondary)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
@@ -1106,33 +1081,28 @@ private struct InAppTranslationSandboxSheet: View {
     // MARK: - Unified Two-Section Card
 
     private var unifiedTranslationCard: some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let borderColor: Color = isSourceFocused
+            ? palette.actionTint
+            : Color.primary.opacity(contrast == .increased ? 0.35 : (palette.isDark ? 0.08 : 0.06))
 
         return VStack(alignment: .leading, spacing: 0) {
             sourceSection
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
                 .padding(.top, 12)
-                .padding(.bottom, 12)
+                .padding(.bottom, 10)
 
             Divider()
-                .overlay(palette.trackBackground.opacity(0.8))
-                .padding(.horizontal, 16)
+                .opacity(0.55)
+                .padding(.horizontal, 14)
 
             translationSection
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, shouldShowCardUtilityBar ? 6 : 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(palette.contentSurface, in: shape)
         .overlay {
-            shape.strokeBorder(
-                isSourceFocused
-                    ? palette.accent
-                    : (contrast == .increased ? palette.textSecondary : palette.trackBackground.opacity(0.65)),
-                lineWidth: isSourceFocused ? 1.25 : (contrast == .increased ? 1 : 0.5)
-            )
-            .allowsHitTesting(false)
+            shape.strokeBorder(borderColor, lineWidth: isSourceFocused ? 1.25 : 0.5)
+                .allowsHitTesting(false)
         }
     }
 
@@ -1226,7 +1196,7 @@ private struct InAppTranslationSandboxSheet: View {
     }
 
     private var translationSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             if case .unconfigured(let reason) = controller.phase {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "key.slash")
@@ -1239,7 +1209,8 @@ private struct InAppTranslationSandboxSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.vertical, 4)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
                 Spacer(minLength: 0)
             } else {
                 ScrollViewReader { proxy in
@@ -1255,6 +1226,7 @@ private struct InAppTranslationSandboxSheet: View {
                                     .lineSpacing(4)
                                     .foregroundStyle(palette.textPrimary)
                                     .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
 
                                 if controller.isStreaming {
@@ -1295,6 +1267,9 @@ private struct InAppTranslationSandboxSheet: View {
                                 .frame(height: 1)
                                 .id(Self.resultBottomAnchor)
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 11)
+                        .padding(.bottom, 8)
                     }
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 6).onChanged { _ in
@@ -1340,18 +1315,34 @@ private struct InAppTranslationSandboxSheet: View {
                         palette.statusError.opacity(palette.isDark ? 0.16 : 0.10),
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, shouldShowCardUtilityBar ? 4 : 12)
                 }
 
                 if shouldShowCardUtilityBar {
-                    HStack(spacing: 16) {
+                    HStack(spacing: 2) {
+                        if controller.canCopy {
+                            Button {
+                                copyResult()
+                            } label: {
+                                Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                                    .font(.subheadline)
+                                    .foregroundStyle(copiedRecently ? palette.actionTint : Color.secondary)
+                                    .frame(minWidth: 34, minHeight: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
+                        }
+
                         if controller.hasSendableEditedDraft {
                             Button {
                                 submitDraft()
                             } label: {
                                 Image(systemName: "arrow.clockwise")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(palette.textSecondary)
-                                    .frame(minWidth: 36, minHeight: 36)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 34, minHeight: 34)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -1360,28 +1351,51 @@ private struct InAppTranslationSandboxSheet: View {
 
                         Spacer(minLength: 8)
 
-                        if controller.canCopy {
-                            Button {
-                                copyResult()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                                        .font(.subheadline.weight(.medium))
-                                    if copiedRecently {
-                                        Text("已复制")
-                                            .font(.caption.weight(.medium))
-                                    }
-                                }
-                                .foregroundStyle(copiedRecently ? palette.actionTint : palette.textSecondary)
-                                .frame(minWidth: 36, minHeight: 36)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
-                        }
+                        inlineModelPicker
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var inlineModelPicker: some View {
+        if controller.availableModels.count > 1, let activeID = controller.activeModelID {
+            Menu {
+                ForEach(controller.availableModels) { model in
+                    Button {
+                        controller.selectModel(model)
+                    } label: {
+                        menuSelectionLabel(model.id, selected: model.id == activeID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(activeID)
+                        .font(.footnote)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .medium))
+                        .opacity(0.7)
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换翻译模型，当前：\(activeID)")
+        } else if let activeID = activeModelID {
+            Text(activeID)
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 4)
         }
     }
 

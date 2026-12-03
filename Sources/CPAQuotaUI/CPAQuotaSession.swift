@@ -715,6 +715,7 @@ public final class CPAQuotaSession {
             server: server,
             modelID: model.id,
             modelOwnedBy: model.ownedBy,
+            availableModels: chatWorkspace.models,
             defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
                 ?? TranslationPromptBuilder.defaultBaseInstruction,
             themeMode: themeMode
@@ -722,7 +723,24 @@ public final class CPAQuotaSession {
             try? translationConfigStore.clear()
             return
         }
-        try? translationConfigStore.write(config)
+        do {
+            try translationConfigStore.write(config)
+        } catch {
+            // If an unusually large model catalog pushes encoded JSON past the
+            // fail-closed size ceiling, fall back to syncing the active model alone
+            // so system translation stays functional.
+            if !config.availableModels.isEmpty,
+               let fallbackConfig = try? TranslationSharedConfiguration(
+                   server: server,
+                   modelID: model.id,
+                   modelOwnedBy: model.ownedBy,
+                   availableModels: [],
+                   defaultInstruction: config.defaultInstruction,
+                   themeMode: themeMode
+               ) {
+                try? translationConfigStore.write(fallbackConfig)
+            }
+        }
     }
 
     private func updateSavedServer(_ server: CPAServer?) {

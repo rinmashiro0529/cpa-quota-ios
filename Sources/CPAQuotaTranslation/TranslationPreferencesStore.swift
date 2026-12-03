@@ -16,25 +16,39 @@ public struct TranslationUserPreferences: Codable, Equatable, Sendable {
     public var source: TranslationSourceSelection
     public var target: TranslationTargetSelection
     public var style: TranslationStyleMode
+    public var selectedModelID: String?
+    public var selectedModelServerID: String?
+    public var baseConfigModelID: String?
     public var updatedAt: Date
 
     public init(
         source: TranslationSourceSelection = .auto,
         target: TranslationTargetSelection = .smartZhEn,
         style: TranslationStyleMode = .standard,
+        selectedModelID: String? = nil,
+        selectedModelServerID: String? = nil,
+        baseConfigModelID: String? = nil,
         updatedAt: Date = Date()
     ) {
         self.version = Self.currentVersion
         self.source = source
         self.target = target
         self.style = style
+        self.selectedModelID = Self.normalizedOptionalString(selectedModelID)
+        self.selectedModelServerID = Self.normalizedOptionalString(selectedModelServerID)
+        self.baseConfigModelID = Self.normalizedOptionalString(baseConfigModelID)
         self.updatedAt = updatedAt
     }
 
     public static let `default` = TranslationUserPreferences()
 
+    private static func normalizedOptionalString(_ value: String?) -> String? {
+        guard let value else { return nil }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case version, source, target, style, updatedAt
+        case version, source, target, style, selectedModelID, selectedModelServerID, baseConfigModelID, updatedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -47,6 +61,9 @@ public struct TranslationUserPreferences: Codable, Equatable, Sendable {
             source: try container.decode(TranslationSourceSelection.self, forKey: .source),
             target: try container.decode(TranslationTargetSelection.self, forKey: .target),
             style: try container.decode(TranslationStyleMode.self, forKey: .style),
+            selectedModelID: try container.decodeIfPresent(String.self, forKey: .selectedModelID),
+            selectedModelServerID: try container.decodeIfPresent(String.self, forKey: .selectedModelServerID),
+            baseConfigModelID: try container.decodeIfPresent(String.self, forKey: .baseConfigModelID),
             updatedAt: try container.decode(Date.self, forKey: .updatedAt)
         )
     }

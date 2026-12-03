@@ -109,7 +109,7 @@ private struct TranslationPillButtonStyle: ButtonStyle {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, minHeight: 48)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
                     isEnabled ? backgroundColor : backgroundColor.opacity(0.42),
                     in: Capsule()
@@ -156,28 +156,60 @@ struct TranslationSheetView: View {
         BrandPalette(colorScheme: colorScheme, contrast: contrast)
     }
 
+    private var cardSurfaceColor: Color {
+        #if canImport(UIKit)
+        colorScheme == .dark ? Color.white.opacity(0.075) : Color(uiColor: .systemBackground)
+        #else
+        colorScheme == .dark ? Color.white.opacity(0.075) : Color.white
+        #endif
+    }
+
+    private var secondaryPillBackground: Color {
+        colorScheme == .dark ? Color.white.opacity(0.11) : Color.primary.opacity(0.08)
+    }
+
+    private func cardBorderColor(_ palette: BrandPalette, isEditing: Bool) -> Color {
+        isEditing
+            ? palette.actionTint
+            : Color.primary.opacity(contrast == .increased ? 0.35 : (colorScheme == .dark ? 0.08 : 0.06))
+    }
+
     var body: some View {
         let activePalette = palette
-        ZStack(alignment: .top) {
-            BrandCanvasBackground()
+        VStack(spacing: 0) {
+            if case .unconfigured(let reason) = controller.phase {
+                unconfiguredView(reason: reason, palette: activePalette)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 12)
+            } else {
+                topControlRow(activePalette)
 
-            VStack(spacing: 12) {
-                if case .unconfigured(let reason) = controller.phase {
-                    unconfiguredView(reason: reason, palette: activePalette)
+                if controller.isEditingInput {
+                    editingCard(activePalette)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
+                        .padding(.bottom, 8)
                 } else {
-                    topControlRow(activePalette)
-                    unifiedTranslationCard(activePalette)
+                    readOnlyScrollContent(activePalette)
+                }
+
+                if !controller.isEditingInput, case .failed(let failure, _) = controller.phase {
+                    pinnedErrorBanner(failure: failure, palette: activePalette)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, shouldShowBottomActionBar ? 8 : 12)
+                }
+
+                if shouldShowBottomActionBar {
                     actionBar(activePalette)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 12)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .preferredColorScheme(controller.configuration?.themeMode.preferredColorScheme)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .tint(activePalette.actionTint)
-        .brandPaletteEnvironment()
         .task(id: initialInputText) {
             stopSpeech()
             isSourceExpanded = false
@@ -195,6 +227,9 @@ struct TranslationSheetView: View {
             stopSpeech()
         }
         .onChange(of: controller.styleMode) { _, _ in
+            stopSpeech()
+        }
+        .onChange(of: controller.activeModelID) { _, _ in
             stopSpeech()
         }
         .onDisappear {
@@ -219,38 +254,21 @@ struct TranslationSheetView: View {
             || displayedSourceText.split(separator: "\n", omittingEmptySubsequences: false).count >= 3
     }
 
-    private var isStoppedOrFailed: Bool {
-        switch controller.phase {
-        case .stopped, .failed: true
-        default: false
+    private var shouldShowBottomActionBar: Bool {
+        if controller.isEditingInput {
+            return true
         }
+        return !controller.isStreaming && context.allowsReplacement && controller.canReplace
     }
 
-    private var shouldShowCardCopyAction: Bool {
-        controller.canCopy && (context.allowsReplacement || isStoppedOrFailed)
-    }
-
-    private var shouldShowCardUtilityBar: Bool {
-        guard !controller.isEditingInput, !controller.isStreaming else { return false }
-        #if canImport(AVFAudio)
-        if controller.canCopy { return true }
-        #endif
-        return controller.hasSendableSource || shouldShowCardCopyAction
+    private var shouldShowIdleUtilityRow: Bool {
+        controller.canCopy || controller.hasSendableSource || controller.activeModelID != nil
     }
 
     // MARK: - Top Control Row
 
     private func topControlRow(_ palette: BrandPalette) -> some View {
-        HStack(spacing: 8) {
-            languagePairCapsule(palette)
-            styleModeMenu(palette)
-        }
-        .disabled(controller.isEditingInput)
-        .opacity(controller.isEditingInput ? 0.45 : 1)
-    }
-
-    private func languagePairCapsule(_ palette: BrandPalette) -> some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 6) {
             sourceLanguageMenu(palette)
 
             Button {
@@ -258,26 +276,24 @@ struct TranslationSheetView: View {
                 controller.swapLanguages()
             } label: {
                 Image(systemName: "arrow.left.arrow.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.textSecondary)
-                    .frame(minWidth: 32, minHeight: 36)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 28, minHeight: 32)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("交换源语言与目标语言")
 
             targetLanguageMenu(palette)
+
+            Spacer(minLength: 6)
+
+            styleModeMenu(palette)
         }
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 36)
-        .background(palette.insetSurface, in: Capsule())
-        .overlay {
-            if contrast == .increased {
-                Capsule()
-                    .strokeBorder(palette.textSecondary, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-        }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .disabled(controller.isEditingInput)
+        .opacity(controller.isEditingInput ? 0.4 : 1)
     }
 
     private func sourceLanguageMenu(_ palette: BrandPalette) -> some View {
@@ -309,7 +325,7 @@ struct TranslationSheetView: View {
                 }
             }
         } label: {
-            languageMenuSegmentLabel(controller.sourceLanguage.displayName, palette: palette)
+            languageMenuLabel(controller.sourceLanguage.displayName, palette: palette)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
@@ -344,7 +360,7 @@ struct TranslationSheetView: View {
                 }
             }
         } label: {
-            languageMenuSegmentLabel(controller.targetLanguage.displayName, palette: palette)
+            languageMenuLabel(controller.targetLanguage.displayName, palette: palette)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
@@ -366,20 +382,19 @@ struct TranslationSheetView: View {
         }
     }
 
-    private func languageMenuSegmentLabel(_ title: String, palette: BrandPalette) -> some View {
+    private func languageMenuLabel(_ title: String, palette: BrandPalette) -> some View {
         HStack(spacing: 3) {
             Text(title)
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(palette.textPrimary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Image(systemName: "chevron.down")
+                .minimumScaleFactor(0.78)
+            Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(palette.textMuted)
+                .opacity(0.75)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: 36)
+        .foregroundStyle(palette.actionTint)
+        .frame(minHeight: 32)
         .contentShape(Rectangle())
     }
 
@@ -398,34 +413,23 @@ struct TranslationSheetView: View {
                     )
                 }
             }
-
-            if let modelID = controller.configuration?.modelID {
-                Section {
-                    Text("当前模型：\(modelID)")
-                }
-            }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: controller.styleMode.symbolName)
                     .font(.caption.weight(.medium))
                     .accessibilityHidden(true)
                 Text(controller.styleMode.shortName)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .opacity(0.7)
+                    .accessibilityHidden(true)
             }
             .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(isCustomStyle ? palette.actionTint : palette.textPrimary)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 36)
-            .background(isCustomStyle ? palette.accentSoft : palette.insetSurface, in: Capsule())
-            .overlay {
-                if contrast == .increased {
-                    Capsule()
-                        .strokeBorder(isCustomStyle ? palette.accent : palette.textSecondary, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Capsule())
+            .foregroundStyle(isCustomStyle ? palette.actionTint : Color.secondary)
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
@@ -442,46 +446,358 @@ struct TranslationSheetView: View {
         }
     }
 
-    // MARK: - Unified Two-Section Card
+    // MARK: - Read-Only Unified Scrollable Card
 
-    private func unifiedTranslationCard(_ palette: BrandPalette) -> some View {
-        let isEditing = controller.isEditingInput
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    private func readOnlyScrollContent(_ palette: BrandPalette) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.resultTopAnchor)
 
-        return VStack(alignment: .leading, spacing: 0) {
-            sourceSection(palette, isEditing: isEditing)
+                    readOnlyCard(palette)
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.resultBottomAnchor)
+                }
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
+                .padding(.top, 5)
                 .padding(.bottom, 12)
-
-            Divider()
-                .overlay(palette.trackBackground.opacity(0.8))
-                .padding(.horizontal, 16)
-
-            translationSection(palette, isEditing: isEditing)
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, shouldShowCardUtilityBar ? 6 : 14)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 6).onChanged { _ in
+                    if controller.isStreaming {
+                        userScrolledUp = true
+                    }
+                }
+            )
+            .onChange(of: controller.currentResultText) { _, newText in
+                guard controller.isStreaming,
+                      !userScrolledUp,
+                      newText.count > Self.autoScrollThreshold else {
+                    return
+                }
+                scrollToResultBottom(proxy)
+            }
+            .onChange(of: controller.phase) { oldPhase, newPhase in
+                if case .streaming = oldPhase,
+                   case .completed(let finalText) = newPhase,
+                   !userScrolledUp,
+                   finalText.count > Self.autoScrollThreshold {
+                    scrollToResultTop(proxy)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if controller.isStreaming && userScrolledUp {
+                    Button {
+                        userScrolledUp = false
+                        scrollToResultBottom(proxy)
+                    } label: {
+                        Label("跟随最新", systemImage: "arrow.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.regularMaterial, in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                    .allowsHitTesting(false)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 20)
+                    .padding(.bottom, 16)
+                    .accessibilityLabel("滚动到最新译文")
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(palette.contentSurface, in: shape)
+    }
+
+    private func readOnlyCard(_ palette: BrandPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            readOnlySourceSection(palette)
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+            Divider()
+                .opacity(0.55)
+                .padding(.horizontal, 14)
+
+            readOnlyTranslationBody(palette)
+                .padding(.horizontal, 14)
+                .padding(.top, 11)
+                .padding(.bottom, 8)
+
+            if controller.isStreaming {
+                streamingUtilityRow
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            } else if shouldShowIdleUtilityRow {
+                idleUtilityRow(palette)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(cardSurfaceColor, in: shape)
         .overlay {
-            shape.strokeBorder(
-                isEditing
-                    ? palette.accent
-                    : (contrast == .increased ? palette.textSecondary : palette.trackBackground.opacity(0.65)),
-                lineWidth: isEditing ? 1.25 : (contrast == .increased ? 1 : 0.5)
-            )
-            .allowsHitTesting(false)
+            shape.strokeBorder(cardBorderColor(palette, isEditing: false), lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
     }
 
-    // MARK: Upper Section — Source
+    private func readOnlySourceSection(_ palette: BrandPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                if displayedSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("点按右上角编辑输入待翻译原文。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    sourceTextView
+                }
+
+                Button {
+                    beginEditingSource()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 30, minHeight: 28, alignment: .topTrailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("编辑原文")
+            }
+
+            if let directive = controller.activeDirective {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkle")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.actionTint)
+                        .accessibilityHidden(true)
+                    Text("指令：\(directive)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Button {
+                        triggerSelectionHaptic()
+                        controller.clearActiveDirectiveAndRetranslate()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .frame(minWidth: 22, minHeight: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除指令并重新翻译")
+                }
+            }
+        }
+    }
 
     @ViewBuilder
-    private func sourceSection(_ palette: BrandPalette, isEditing: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if isEditing {
+    private var sourceTextView: some View {
+        let baseText = Text(displayedSourceText)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(isSourceExpanded ? nil : 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        if shouldOfferSourceExpansion {
+            baseText
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                        isSourceExpanded.toggle()
+                    }
+                }
+                .accessibilityHint("轻点展开或收起原文")
+                .accessibilityAddTraits(.isButton)
+        } else {
+            baseText
+        }
+    }
+
+    private func readOnlyTranslationBody(_ palette: BrandPalette) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !controller.currentResultText.isEmpty {
+                Text(controller.currentResultText)
+                    .font(.body)
+                    .lineSpacing(4)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if controller.isStreaming {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("正在生成…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            } else if controller.isStreaming {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(controller.isThinkingOnly ? "正在思考…" : "正在翻译…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+            } else if case .idle = controller.phase {
+                Text("点按右上角编辑输入待翻译内容。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if case .stopped = controller.phase {
+                Text("已停止生成")
+                    .font(.caption)
+                    .foregroundStyle(palette.statusWarn)
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    private var streamingUtilityRow: some View {
+        HStack {
+            Spacer(minLength: 8)
+            Button {
+                controller.stopStreaming()
+            } label: {
+                Label("停止", systemImage: "stop.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止生成")
+        }
+    }
+
+    private func idleUtilityRow(_ palette: BrandPalette) -> some View {
+        HStack(spacing: 2) {
+            if controller.canCopy {
+                Button {
+                    copyResult()
+                } label: {
+                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                        .font(.subheadline)
+                        .foregroundStyle(copiedRecently ? palette.actionTint : Color.secondary)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
+
+                #if canImport(AVFAudio)
+                Button {
+                    speechController.toggle(
+                        text: controller.currentResultText,
+                        localeIdentifier: controller.speechLocaleIdentifier
+                    )
+                } label: {
+                    Image(systemName: speechController.isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                        .font(.subheadline)
+                        .foregroundStyle(speechController.isSpeaking ? palette.actionTint : Color.secondary)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(speechController.isSpeaking ? "停止朗读" : "朗读译文")
+                #endif
+            }
+
+            if controller.hasSendableSource {
+                Button {
+                    triggerSelectionHaptic()
+                    controller.submitCurrentTranslation()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 34, minHeight: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重译")
+            }
+
+            Spacer(minLength: 8)
+
+            inlineModelPicker
+        }
+    }
+
+    @ViewBuilder
+    private var inlineModelPicker: some View {
+        if controller.availableModels.count > 1, let activeID = controller.activeModelID {
+            Menu {
+                ForEach(controller.availableModels) { model in
+                    Button {
+                        triggerSelectionHaptic()
+                        controller.selectModel(model)
+                    } label: {
+                        menuSelectionLabel(model.id, selected: model.id == activeID)
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(activeID)
+                        .font(.footnote)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .medium))
+                        .opacity(0.7)
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换翻译模型，当前：\(activeID)")
+        } else if let activeID = controller.activeModelID {
+            Text(activeID)
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 4)
+        }
+    }
+
+    // MARK: - Editing Unified Card
+
+    private func editingCard(_ palette: BrandPalette) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text("编辑原文")
                         .font(.caption.weight(.semibold))
@@ -489,7 +805,7 @@ struct TranslationSheetView: View {
                     Spacer(minLength: 6)
                     Text("末尾支持 //要求")
                         .font(.caption2)
-                        .foregroundStyle(palette.textMuted)
+                        .foregroundStyle(.secondary)
                 }
 
                 TextField(
@@ -498,7 +814,7 @@ struct TranslationSheetView: View {
                     axis: .vertical
                 )
                 .font(.body)
-                .foregroundStyle(palette.textPrimary)
+                .foregroundStyle(.primary)
                 .lineLimit(3...8)
                 .focused($isSourceFocused)
                 .toolbar {
@@ -539,282 +855,71 @@ struct TranslationSheetView: View {
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(palette.accentSoft, in: Capsule())
-                    .padding(.top, 2)
-                }
-            } else {
-                HStack(spacing: 12) {
-                    Text("原文")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(palette.textMuted)
-
-                    Spacer(minLength: 8)
-
-                    if shouldOfferSourceExpansion {
-                        Button {
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                                isSourceExpanded.toggle()
-                            }
-                        } label: {
-                            Text(isSourceExpanded ? "收起" : "展开")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(palette.textSecondary)
-                                .frame(minHeight: 32)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isSourceExpanded ? "收起原文" : "展开全部原文")
-                    }
-
-                    Button {
-                        beginEditingSource()
-                    } label: {
-                        Text("编辑")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.actionTint)
-                            .frame(minHeight: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("编辑原文")
-                }
-
-                if displayedSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("点按「编辑」输入待翻译原文。")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text(displayedSourceText)
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(isSourceExpanded ? 10 : 2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if let directive = controller.activeDirective {
-                    HStack(spacing: 5) {
-                        Image(systemName: "sparkle")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(palette.actionTint)
-                            .accessibilityHidden(true)
-                        Text("指令：\(directive)")
-                            .font(.caption)
-                            .foregroundStyle(palette.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Button {
-                            triggerSelectionHaptic()
-                            controller.clearActiveDirectiveAndRetranslate()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(palette.textMuted)
-                                .frame(minWidth: 24, minHeight: 24)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除指令并重新翻译")
-                    }
-                    .padding(.top, 2)
-                }
-            }
-        }
-    }
-
-    // MARK: Lower Section — Hero Translation
-
-    private func translationSection(_ palette: BrandPalette, isEditing: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Color.clear
-                            .frame(height: 1)
-                            .id(Self.resultTopAnchor)
-
-                        if !controller.currentResultText.isEmpty {
-                            Text(controller.currentResultText)
-                                .font(.body)
-                                .lineSpacing(4)
-                                .foregroundStyle(palette.textPrimary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-
-                            if controller.isStreaming {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                    Text("正在生成…")
-                                        .font(.caption)
-                                        .foregroundStyle(palette.textMuted)
-                                }
-                                .padding(.top, 2)
-                            }
-                        } else if controller.isStreaming {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(controller.isThinkingOnly ? "正在思考…" : "正在翻译…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(palette.textSecondary)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 4)
-                        } else if case .idle = controller.phase {
-                            Text("点按上方「编辑」输入待翻译内容。")
-                                .font(.subheadline)
-                                .foregroundStyle(palette.textMuted)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-
-                        if case .stopped = controller.phase {
-                            Text("已停止生成")
-                                .font(.caption)
-                                .foregroundStyle(palette.statusWarn)
-                                .padding(.top, 2)
-                        }
-
-                        Color.clear
-                            .frame(height: 1)
-                            .id(Self.resultBottomAnchor)
-                    }
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 6).onChanged { _ in
-                        if controller.isStreaming {
-                            userScrolledUp = true
-                        }
-                    }
-                )
-                .onChange(of: controller.currentResultText) { _, newText in
-                    guard controller.isStreaming,
-                          !userScrolledUp,
-                          newText.count > Self.autoScrollThreshold else {
-                        return
-                    }
-                    scrollToResultBottom(proxy)
-                }
-                .onChange(of: controller.phase) { oldPhase, newPhase in
-                    if case .streaming = oldPhase,
-                       case .completed(let finalText) = newPhase,
-                       !userScrolledUp,
-                       finalText.count > Self.autoScrollThreshold {
-                        scrollToResultTop(proxy)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if controller.isStreaming && userScrolledUp {
-                        Button {
-                            userScrolledUp = false
-                            scrollToResultBottom(proxy)
-                        } label: {
-                            Label("跟随最新", systemImage: "arrow.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(palette.textPrimary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(.regularMaterial, in: Capsule())
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(palette.trackBackground, lineWidth: 0.75)
-                                        .allowsHitTesting(false)
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .padding(4)
-                        .accessibilityLabel("滚动到最新译文")
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if case .failed(let failure, _) = controller.phase {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(palette.statusError)
-                        .accessibilityHidden(true)
-                    Text(failureMessage(failure))
-                        .font(.footnote)
-                        .foregroundStyle(palette.statusError)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    palette.statusError.opacity(palette.isDark ? 0.16 : 0.10),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
-            }
-
-            if shouldShowCardUtilityBar {
-                cardUtilityBar(palette)
-            }
-        }
-        .opacity(isEditing ? 0.42 : 1)
-        .allowsHitTesting(!isEditing)
-    }
-
-    private func cardUtilityBar(_ palette: BrandPalette) -> some View {
-        HStack(spacing: 16) {
-            #if canImport(AVFAudio)
-            if controller.canCopy {
-                Button {
-                    speechController.toggle(
-                        text: controller.currentResultText,
-                        localeIdentifier: controller.speechLocaleIdentifier
+                    .background(
+                        palette.actionTint.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                        in: Capsule()
                     )
-                } label: {
-                    Image(systemName: speechController.isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(speechController.isSpeaking ? palette.actionTint : palette.textSecondary)
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
+                    .padding(.top, 2)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(speechController.isSpeaking ? "停止朗读" : "朗读译文")
             }
-            #endif
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
 
-            if controller.hasSendableSource {
-                Button {
-                    triggerSelectionHaptic()
-                    controller.submitCurrentTranslation()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.textSecondary)
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重译")
+            Divider()
+                .opacity(0.55)
+                .padding(.horizontal, 14)
+
+            ScrollView {
+                readOnlyTranslationBody(palette)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 11)
+                    .padding(.bottom, 12)
             }
-
-            Spacer(minLength: 8)
-
-            if shouldShowCardCopyAction {
-                Button {
-                    copyResult()
-                } label: {
-                    Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(copiedRecently ? palette.actionTint : palette.textSecondary)
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
-            }
+            .opacity(0.4)
+            .allowsHitTesting(false)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(cardSurfaceColor, in: shape)
+        .overlay {
+            shape.strokeBorder(cardBorderColor(palette, isEditing: true), lineWidth: 1.25)
+                .allowsHitTesting(false)
         }
     }
 
-    // MARK: - Primary Bottom Action Bar
+    // MARK: - Pinned Error Banner
+
+    private func pinnedErrorBanner(failure: ChatFailure, palette: BrandPalette) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(palette.statusError)
+                .accessibilityHidden(true)
+            Text(failureMessage(failure))
+                .font(.footnote)
+                .foregroundStyle(palette.statusError)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("重试") {
+                triggerSelectionHaptic()
+                controller.submitCurrentTranslation()
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(palette.actionTint)
+            .buttonStyle(.plain)
+            .disabled(!controller.hasSendableSource)
+            .opacity(controller.hasSendableSource ? 1 : 0.45)
+            .padding(.leading, 4)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            palette.statusError.opacity(colorScheme == .dark ? 0.16 : 0.10),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    // MARK: - Conditional Bottom Action Bar
 
     private func actionBar(_ palette: BrandPalette) -> some View {
         let primaryStyle = TranslationPillButtonStyle(
@@ -825,9 +930,9 @@ struct TranslationSheetView: View {
             reduceMotion: reduceMotion
         )
         let secondaryStyle = TranslationPillButtonStyle(
-            backgroundColor: palette.insetSurface,
-            foregroundColor: palette.textPrimary,
-            borderColor: contrast == .increased ? palette.textSecondary : nil,
+            backgroundColor: secondaryPillBackground,
+            foregroundColor: Color.primary,
+            borderColor: contrast == .increased ? Color.primary.opacity(0.35) : nil,
             fontWeight: .medium,
             reduceMotion: reduceMotion
         )
@@ -844,36 +949,12 @@ struct TranslationSheetView: View {
                 }
                 .buttonStyle(primaryStyle)
                 .disabled(!controller.hasSendableEditedDraft)
-            } else if controller.isStreaming {
-                Button("停止生成") {
-                    controller.stopStreaming()
-                }
-                .buttonStyle(secondaryStyle)
-            } else if case .stopped = controller.phase {
-                Button("重新翻译") {
-                    controller.submitCurrentTranslation()
-                }
-                .buttonStyle(primaryStyle)
-                .disabled(!controller.hasSendableSource)
-            } else if case .failed = controller.phase {
-                Button("重试") {
-                    controller.submitCurrentTranslation()
-                }
-                .buttonStyle(primaryStyle)
-                .disabled(!controller.hasSendableSource)
-            } else if context.allowsReplacement {
+            } else if !controller.isStreaming && context.allowsReplacement && controller.canReplace {
                 Button("替换原文") {
                     stopSpeech()
                     context.finish(translation: AttributedString(controller.currentResultText))
                 }
                 .buttonStyle(primaryStyle)
-                .disabled(!controller.canReplace)
-            } else {
-                Button(copiedRecently ? "已复制" : "复制译文") {
-                    copyResult()
-                }
-                .buttonStyle(primaryStyle)
-                .disabled(!controller.canCopy)
             }
         }
     }
@@ -884,6 +965,7 @@ struct TranslationSheetView: View {
         reason: TranslationSessionController.UnconfiguredReason,
         palette: BrandPalette
     ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         let primaryStyle = TranslationPillButtonStyle(
             backgroundColor: palette.accent,
             foregroundColor: Color.white,
@@ -900,11 +982,11 @@ struct TranslationSheetView: View {
                 .accessibilityHidden(true)
             Text(unconfiguredTitle(reason))
                 .font(.headline)
-                .foregroundStyle(palette.textPrimary)
+                .foregroundStyle(.primary)
                 .multilineTextAlignment(.center)
             Text(unconfiguredDetail(reason))
                 .font(.subheadline)
-                .foregroundStyle(palette.textSecondary)
+                .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 12)
 
@@ -932,20 +1014,24 @@ struct TranslationSheetView: View {
                         .accessibilityHidden(true)
                     Text("当前应用无法直接跳转。请手动打开 CPA Quota，前往「AI 对话 › 对话设置 › 系统翻译」查看并完成配置。")
                         .font(.footnote)
-                        .foregroundStyle(palette.textSecondary)
+                        .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(12)
                 .background(
-                    palette.insetSurface,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    secondaryPillBackground,
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
             }
             Spacer()
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .quotaContentSurface(cornerRadius: 20)
+        .background(cardSurfaceColor, in: shape)
+        .overlay {
+            shape.strokeBorder(cardBorderColor(palette, isEditing: false), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
     }
 
     // MARK: - Actions & Helpers

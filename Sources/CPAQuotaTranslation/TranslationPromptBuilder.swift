@@ -102,6 +102,7 @@ public enum TranslationPromptBuilder {
         customInstruction: String? = nil,
         configuration: TranslationSharedConfiguration,
         apiKey: CPAClientAPIKey,
+        selectedModel: CPAModel? = nil,
         nonce: String? = nil
     ) -> ChatEngineRequest? {
         guard !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -116,8 +117,8 @@ public enum TranslationPromptBuilder {
         return ChatEngineRequest(
             baseURL: configuration.inferenceBaseURL,
             apiKey: apiKey,
-            modelID: configuration.modelID,
-            modelOwnedBy: configuration.modelOwnedBy,
+            modelID: selectedModel?.id ?? configuration.modelID,
+            modelOwnedBy: selectedModel != nil ? selectedModel?.ownedBy : configuration.modelOwnedBy,
             instructions: systemInstructions(
                 source: source,
                 target: target,

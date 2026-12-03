@@ -13,12 +13,14 @@ public enum TranslationSharedConfigError: Error, Equatable, Sendable {
 /// stays in the shared Keychain access group.
 public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
     public static let currentVersion = 1
-    public static let maximumEncodedBytes = 16_384
+    public static let maximumEncodedBytes = 65_536
+    public static let maximumAvailableModels = 200
 
     public let version: Int
     public let server: CPAServer
     public let modelID: String
     public let modelOwnedBy: String?
+    public let availableModels: [CPAModel]
     public let defaultInstruction: String
     public let themeMode: CPAThemeMode
     public let updatedAt: Date
@@ -27,6 +29,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
         server: CPAServer,
         modelID: String,
         modelOwnedBy: String? = nil,
+        availableModels: [CPAModel] = [],
         defaultInstruction: String = TranslationPromptBuilder.defaultBaseInstruction,
         themeMode: CPAThemeMode = .system,
         updatedAt: Date = Date()
@@ -40,12 +43,51 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
         self.server = server
         self.modelID = trimmedModel
         self.modelOwnedBy = modelOwnedBy
+        self.availableModels = Self.sanitizedAvailableModels(availableModels, activeModelID: trimmedModel)
         let trimmedInstruction = defaultInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         self.defaultInstruction = trimmedInstruction.isEmpty
             ? TranslationPromptBuilder.defaultBaseInstruction
             : trimmedInstruction
         self.themeMode = themeMode
         self.updatedAt = updatedAt
+    }
+
+    public var selectableModels: [CPAModel] {
+        let activeModel = CPAModel(id: modelID, ownedBy: modelOwnedBy)
+        var seen = Set<String>()
+        var models: [CPAModel] = []
+        if !availableModels.contains(where: { $0.id == modelID }) {
+            _ = seen.insert(modelID)
+            models.append(activeModel)
+        }
+        for availableModel in availableModels {
+            guard seen.insert(availableModel.id).inserted else { continue }
+            models.append(availableModel.id == modelID ? activeModel : availableModel)
+        }
+        return models
+    }
+
+    private static func sanitizedAvailableModels(
+        _ models: [CPAModel],
+        activeModelID: String
+    ) -> [CPAModel] {
+        var seen = Set<String>()
+        var sanitized: [CPAModel] = []
+        for model in models {
+            let trimmedID = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty,
+                  trimmedID.utf8.count <= 256,
+                  seen.insert(trimmedID).inserted else { continue }
+            sanitized.append(CPAModel(id: trimmedID, ownedBy: model.ownedBy))
+        }
+
+        guard sanitized.count > Self.maximumAvailableModels else { return sanitized }
+        var capped = Array(sanitized.prefix(Self.maximumAvailableModels))
+        if let activeIndex = sanitized.firstIndex(where: { $0.id == activeModelID }),
+           activeIndex >= Self.maximumAvailableModels {
+            capped[Self.maximumAvailableModels - 1] = sanitized[activeIndex]
+        }
+        return capped
     }
 
     public var inferenceBaseURL: URL {
@@ -57,7 +99,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, server, modelID, modelOwnedBy, defaultInstruction, themeMode, updatedAt
+        case version, server, modelID, modelOwnedBy, availableModels, defaultInstruction, themeMode, updatedAt
     }
 
     public init(from decoder: any Decoder) throws {
@@ -69,6 +111,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
             server: container.decode(CPAServer.self, forKey: .server),
             modelID: container.decode(String.self, forKey: .modelID),
             modelOwnedBy: container.decodeIfPresent(String.self, forKey: .modelOwnedBy),
+            availableModels: container.decodeIfPresent([CPAModel].self, forKey: .availableModels) ?? [],
             defaultInstruction: container.decodeIfPresent(String.self, forKey: .defaultInstruction)
                 ?? TranslationPromptBuilder.defaultBaseInstruction,
             themeMode: container.decodeIfPresent(CPAThemeMode.self, forKey: .themeMode) ?? .system,

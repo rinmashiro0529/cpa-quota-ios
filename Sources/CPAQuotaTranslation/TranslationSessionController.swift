@@ -28,6 +28,7 @@ public final class TranslationSessionController {
     public var styleMode: TranslationStyleMode = .standard
     public private(set) var phase: Phase = .idle
     public private(set) var configuration: TranslationSharedConfiguration?
+    public private(set) var selectedModelID: String? = nil
     public private(set) var isThinkingOnly: Bool = false
     public private(set) var isEditingInput: Bool = false
     public private(set) var usesManualDirectiveParsing: Bool = false
@@ -104,6 +105,24 @@ public final class TranslationSessionController {
         }?.id
     }
 
+    public var availableModels: [CPAModel] {
+        configuration?.selectableModels ?? []
+    }
+
+    public var activeModel: CPAModel? {
+        guard let configuration else { return nil }
+        if let selectedModelID {
+            return availableModels.first(where: { $0.id == selectedModelID })
+                ?? CPAModel(id: configuration.modelID, ownedBy: configuration.modelOwnedBy)
+        }
+        return availableModels.first(where: { $0.id == configuration.modelID })
+            ?? CPAModel(id: configuration.modelID, ownedBy: configuration.modelOwnedBy)
+    }
+
+    public var activeModelID: String? {
+        activeModel?.id
+    }
+
     private var trimmedCustomInstruction: String? {
         let trimmed = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
@@ -154,7 +173,9 @@ public final class TranslationSessionController {
     /// `//` directive parsing with `allowsInlineDirectives`.
     public func loadAndStart(initialText: String, allowsInlineDirectives: Bool = false) async {
         cancelActiveStream(markStopped: false)
-        if let preferences = preferencesStore.read() {
+        selectedModelID = nil
+        let preferences = preferencesStore.read()
+        if let preferences {
             sourceLanguage = preferences.source
             targetLanguage = preferences.target
             styleMode = preferences.style
@@ -173,6 +194,13 @@ public final class TranslationSessionController {
             return
         }
         configuration = config
+        if let persistedModelID = preferences?.selectedModelID,
+           preferences?.selectedModelServerID == config.server.identifier,
+           preferences?.baseConfigModelID == config.modelID,
+           config.selectableModels.contains(where: { $0.id == persistedModelID }),
+           persistedModelID != config.modelID {
+            selectedModelID = persistedModelID
+        }
 
         do {
             let stored = try await secrets.loadSecret(account: config.apiKeyAccount)
@@ -292,11 +320,21 @@ public final class TranslationSessionController {
         persistPreferencesAndRetranslateIfNeeded()
     }
 
+    public func selectModel(_ model: CPAModel) {
+        guard let configuration else { return }
+        guard availableModels.contains(where: { $0.id == model.id }) else { return }
+        let nextSelectedID: String? = model.id == configuration.modelID ? nil : model.id
+        guard nextSelectedID != selectedModelID else { return }
+        selectedModelID = nextSelectedID
+        persistPreferencesAndRetranslateIfNeeded()
+    }
+
     public func resetPreferencesToDefault() {
         try? preferencesStore.clear()
         sourceLanguage = .auto
         targetLanguage = .smartZhEn
         styleMode = .standard
+        selectedModelID = nil
     }
 
     /// Cancels the in-flight stream cleanly without clearing partial output.
@@ -326,7 +364,8 @@ public final class TranslationSessionController {
             style: styleMode,
             customInstruction: activeDirective,
             configuration: configuration,
-            apiKey: apiKey
+            apiKey: apiKey,
+            selectedModel: activeModel
         ) else {
             cancelActiveStream(markStopped: false)
             isThinkingOnly = false
@@ -394,6 +433,9 @@ public final class TranslationSessionController {
             source: sourceLanguage,
             target: targetLanguage,
             style: styleMode,
+            selectedModelID: selectedModelID,
+            selectedModelServerID: selectedModelID != nil ? configuration?.server.identifier : nil,
+            baseConfigModelID: selectedModelID != nil ? configuration?.modelID : nil,
             updatedAt: Date()
         )
         try? preferencesStore.write(preferences)

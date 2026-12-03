@@ -156,13 +156,20 @@ private struct TranslationControllerFixture {
 
 @MainActor
 private func makeTranslationControllerFixture(
+    modelOwnedBy: String? = nil,
+    availableModels: [CPAModel] = [],
     responder: @escaping @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan
 ) async throws -> TranslationControllerFixture {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("TranslationControllerTest-\(UUID().uuidString)", isDirectory: true)
     let store = SharedTranslationConfigurationStore(directoryURL: dir)
     let server = try CPAServer(baseURL: "https://cpa.example.com")
-    let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
+    let config = try TranslationSharedConfiguration(
+        server: server,
+        modelID: "gpt-4.1-mini",
+        modelOwnedBy: modelOwnedBy,
+        availableModels: availableModels
+    )
     try store.write(config)
 
     let secrets = MemorySecretStore()
@@ -730,6 +737,298 @@ struct TranslationSessionControllerTests {
         #expect(restoredRequest.instructions.contains("风格模式：\(TranslationStyleMode.polish.promptRule)"))
     }
 
+    @Test func selectModelImmediatelyRetranslatesWithSelectedModelAndPersistsOverride() async throws {
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        #expect(fixture.controller.selectedModelID == nil)
+        #expect(fixture.controller.activeModelID == "gpt-4.1-mini")
+        #expect(fixture.controller.availableModels == catalog)
+
+        fixture.controller.selectModel(catalog[1])
+        #expect(fixture.controller.selectedModelID == "claude-sonnet-4")
+        #expect(fixture.controller.activeModel == catalog[1])
+        await fixture.engine.waitForRequestCount(2)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        #expect(requests[0].modelID == "gpt-4.1-mini")
+        #expect(requests[0].modelOwnedBy == "base-owner")
+        #expect(requests[1].modelID == "claude-sonnet-4")
+        #expect(requests[1].modelOwnedBy == "anthropic")
+
+        let config = try #require(fixture.configStore.read())
+        let stored = try #require(fixture.preferencesStore.read())
+        #expect(stored.selectedModelID == "claude-sonnet-4")
+        #expect(stored.selectedModelServerID == config.server.identifier)
+        #expect(stored.baseConfigModelID == config.modelID)
+    }
+
+    @Test func reloadWithSameServerAndBaseModelRestoresInlineModelOverride() async throws {
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(catalog[1])
+        await fixture.engine.waitForRequestCount(2)
+
+        let reloadedController = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine
+        )
+        await reloadedController.loadAndStart(initialText: "hello again")
+
+        #expect(reloadedController.selectedModelID == "claude-sonnet-4")
+        #expect(reloadedController.activeModel == catalog[1])
+        await fixture.engine.waitForRequestCount(3)
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == "claude-sonnet-4")
+        #expect(requests[2].modelOwnedBy == "anthropic")
+    }
+
+    @Test func reloadAfterMainAppModelChangeClearsStaleOverrideAndUsesNewBaseModel() async throws {
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            overrideModel
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(2)
+
+        let server = try #require(fixture.configStore.read()?.server)
+        let updatedConfig = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "new-base-model",
+            modelOwnedBy: "new-base-owner",
+            availableModels: [
+                CPAModel(id: "new-base-model", ownedBy: "new-base-owner"),
+                overrideModel
+            ]
+        )
+        try fixture.configStore.write(updatedConfig)
+
+        let reloadedController = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine
+        )
+        await reloadedController.loadAndStart(initialText: "hello again")
+
+        #expect(reloadedController.selectedModelID == nil)
+        #expect(reloadedController.activeModelID == "new-base-model")
+        await fixture.engine.waitForRequestCount(3)
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == "new-base-model")
+        #expect(requests[2].modelOwnedBy == "new-base-owner")
+    }
+
+    @Test func reloadAfterServerSwitchClearsStaleOverrideAndUsesNewServerModel() async throws {
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            overrideModel
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(2)
+
+        let newServer = try CPAServer(baseURL: "https://other-cpa.example.com")
+        let newConfig = try TranslationSharedConfiguration(
+            server: newServer,
+            modelID: "other-server-model",
+            modelOwnedBy: "other-owner",
+            availableModels: [
+                CPAModel(id: "other-server-model", ownedBy: "other-owner"),
+                overrideModel
+            ]
+        )
+        try fixture.configStore.write(newConfig)
+        try await fixture.secrets.saveSecret(
+            #"{"v":1,"key":"sk-test-0001","manual":false}"#,
+            account: newConfig.apiKeyAccount
+        )
+
+        let reloadedController = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine
+        )
+        await reloadedController.loadAndStart(initialText: "hello again")
+
+        #expect(reloadedController.selectedModelID == nil)
+        #expect(reloadedController.activeModelID == "other-server-model")
+        await fixture.engine.waitForRequestCount(3)
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == "other-server-model")
+        #expect(requests[2].modelOwnedBy == "other-owner")
+    }
+
+    @Test func reloadWhenOverriddenModelDisappearsFallsBackToBaseModel() async throws {
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            overrideModel
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(2)
+
+        let server = try #require(fixture.configStore.read()?.server)
+        let updatedConfig = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "gpt-4.1-mini",
+            modelOwnedBy: "base-owner",
+            availableModels: [CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner")]
+        )
+        try fixture.configStore.write(updatedConfig)
+
+        let reloadedController = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine
+        )
+        await reloadedController.loadAndStart(initialText: "hello again")
+
+        #expect(reloadedController.selectedModelID == nil)
+        #expect(reloadedController.activeModelID == "gpt-4.1-mini")
+        await fixture.engine.waitForRequestCount(3)
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == "gpt-4.1-mini")
+        #expect(requests[2].modelOwnedBy == "base-owner")
+    }
+
+    @Test func languageAndStyleChangesPreserveInlineModelOverride() async throws {
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let catalog = [
+            CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner"),
+            overrideModel
+        ]
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: catalog
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(2)
+
+        fixture.controller.selectTargetLanguage(.language(.ja))
+        await fixture.engine.waitForRequestCount(3)
+        fixture.controller.selectStyleMode(.formal)
+        await fixture.engine.waitForRequestCount(4)
+
+        let config = try #require(fixture.configStore.read())
+        let stored = try #require(fixture.preferencesStore.read())
+        #expect(stored.target == .language(.ja))
+        #expect(stored.style == .formal)
+        #expect(stored.selectedModelID == overrideModel.id)
+        #expect(stored.selectedModelServerID == config.server.identifier)
+        #expect(stored.baseConfigModelID == config.modelID)
+        #expect(fixture.controller.selectedModelID == overrideModel.id)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == overrideModel.id)
+        #expect(requests[2].modelOwnedBy == overrideModel.ownedBy)
+        #expect(requests[3].modelID == overrideModel.id)
+        #expect(requests[3].modelOwnedBy == overrideModel.ownedBy)
+    }
+
+    @Test func selectingDefaultModelOrResettingPreferencesClearsInlineModelOverride() async throws {
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let defaultModel = CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner")
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: "base-owner",
+            availableModels: [defaultModel, overrideModel]
+        ) { _, _ in
+            .completing(["result"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForRequestCount(1)
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(2)
+        #expect(fixture.controller.selectedModelID == overrideModel.id)
+
+        fixture.controller.selectModel(defaultModel)
+        #expect(fixture.controller.selectedModelID == nil)
+        #expect(fixture.controller.activeModel == defaultModel)
+        await fixture.engine.waitForRequestCount(3)
+        let stored = try #require(fixture.preferencesStore.read())
+        #expect(stored.selectedModelID == nil)
+        #expect(stored.selectedModelServerID == nil)
+        #expect(stored.baseConfigModelID == nil)
+
+        fixture.controller.selectModel(overrideModel)
+        await fixture.engine.waitForRequestCount(4)
+        #expect(fixture.controller.selectedModelID == overrideModel.id)
+        fixture.controller.resetPreferencesToDefault()
+        #expect(fixture.controller.selectedModelID == nil)
+        #expect(fixture.preferencesStore.read() == nil)
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests[2].modelID == defaultModel.id)
+        #expect(requests[2].modelOwnedBy == defaultModel.ownedBy)
+    }
+
     @Test func reportsMissingConfigurationWhenStoreEmpty() async {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("TranslationEmptyTest-\(UUID().uuidString)", isDirectory: true)
@@ -917,6 +1216,7 @@ struct TranslationConfigurationSyncTests {
         #expect(written.server == fixture.server)
         #expect(written.modelID == "custom-model")
         #expect(written.modelOwnedBy == "custom-owner")
+        #expect(written.availableModels == [CPAModel(id: "custom-model", ownedBy: "custom-owner")])
         #expect(written.defaultInstruction == "译为日文")
         #expect(!fixture.configStore.writes.isEmpty)
         #expect(fixture.configStore.writes.allSatisfy {
