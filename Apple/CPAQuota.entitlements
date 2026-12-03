@@ -4,9 +4,16 @@
 <dict>
 	<key>aps-environment</key>
 	<string>$(APS_ENVIRONMENT)</string>
+	<key>com.apple.developer.translation-app</key>
+	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.icu.nahida.cpaquota</string>
+	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)icu.nahida.cpaquota</string>
+		<string>$(AppIdentifierPrefix)icu.nahida.cpaquota.shared</string>
 	</array>
 </dict>
 </plist>

@@ -29,7 +29,7 @@ public struct BrandMutedTextColor: Equatable, Sendable {
         switch (isDark, increasedContrast) {
         case (false, false): BrandMutedTextColor(red: 0.431, green: 0.412, blue: 0.384) // #6E6962
         case (false, true): BrandMutedTextColor(red: 0.290, green: 0.278, blue: 0.259)  // #4A4742
-        case (true, false): BrandMutedTextColor(red: 0.596, green: 0.573, blue: 0.541)  // #98928A
+        case (true, false): BrandMutedTextColor(red: 0.596, green: 0.573, blue: 0.541) // #98928A
         case (true, true): BrandMutedTextColor(red: 0.745, green: 0.722, blue: 0.690)   // #BEB8B0
         }
     }

@@ -257,6 +257,11 @@ public struct ChatWorkspaceView: View {
                 openConversation(id, replaceStack: true)
             }
         }
+        .task(id: chat.isRequestingSettings) {
+            guard chat.isRequestingSettings else { return }
+            chat.isRequestingSettings = false
+            isPresentingSettings = true
+        }
     }
 
     private var isCredentialReady: Bool {

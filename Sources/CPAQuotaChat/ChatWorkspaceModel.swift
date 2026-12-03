@@ -23,10 +23,13 @@ public final class ChatWorkspaceModel {
     let streamingPersistInterval: Duration
     let maxHydratedConversations: Int
     var discoveryFactory: (@Sendable () async -> CPAAPIKeyDiscovery?)?
+    /// Invoked whenever credentials, models, or translation settings change so the
+    /// containing app can update or clear the shared system translation config.
+    @ObservationIgnored public var onTranslationSyncNeeded: (@MainActor () -> Void)?
 
     public init(
         persistence: any ChatPersistence = ChatFilePersistence.default,
-        secrets: any ChatSecretStore = KeychainSecretStore(),
+        secrets: any ChatSecretStore = KeychainSecretStore.sharedDefault,
         engine: any ChatEngine = AnyLanguageModelChatEngine(),
         searchClient: @escaping @Sendable (ChatSearchProvider) -> any ChatSearchClient = { ChatSearch.client(for: $0) },
         modelCatalog: @escaping @Sendable (CPAServer, CPAClientAPIKey) -> any ChatModelCatalog = { CPAModelCatalogClient(server: $0, apiKey: $1) },
@@ -138,6 +141,7 @@ public final class ChatWorkspaceModel {
         didSet {
             guard !isApplyingLoadedSettings else { return }
             persistSettings(settings)
+            onTranslationSyncNeeded?()
         }
     }
 
@@ -147,6 +151,9 @@ public final class ChatWorkspaceModel {
     /// Set when a completion notification is opened; the chat UI shows that
     /// conversation and clears the request.
     public var requestedConversationID: UUID?
+
+    /// Set when `cpaquota://chat-settings` is opened (e.g. from the translation extension).
+    public var isRequestingSettings = false
 
     // MARK: - Lookup & draft helpers
 

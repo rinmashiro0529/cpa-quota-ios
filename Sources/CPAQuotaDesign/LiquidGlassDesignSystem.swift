@@ -105,8 +105,6 @@ public struct BrandPalette: Equatable, Sendable {
     public var trackBackground: Color {
         isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08)
     }
-
-
 }
 
 /// A content canvas, not a substitute for Liquid Glass. It remains readable

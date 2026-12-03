@@ -3,6 +3,94 @@ import Foundation
 import Security
 #endif
 
+/// Shared App Group and Keychain Access Group identifiers used between the main
+/// app and its extensions. Management keys never use the shared Keychain group.
+public enum CPAQuotaSharedStorage {
+    public static let appGroupIdentifier = "group.icu.nahida.cpaquota"
+    public static let keychainAccessGroupSuffix = "icu.nahida.cpaquota.shared"
+    public static let mainAppBundleIdentifier = "icu.nahida.cpaquota"
+    public static let sharedClientKeyAccountPrefix = "client-api-key|"
+    public static let appIdentifierPrefixInfoKey = "CPAQuotaAppIdentifierPrefix"
+
+    /// Resolved keychain targets for one account. `primaryGroup` is the only
+    /// group used for new writes; `legacyMigrationGroup` is read and cleaned up
+    /// only for accounts eligible for the shared group.
+    public struct KeychainAccessGroupPlan: Equatable, Sendable {
+        public let primaryGroup: String?
+        public let legacyMigrationGroup: String?
+
+        public init(primaryGroup: String?, legacyMigrationGroup: String?) {
+            self.primaryGroup = primaryGroup
+            self.legacyMigrationGroup = legacyMigrationGroup
+        }
+    }
+
+    /// Returns a validated App Identifier Prefix (`TeamID.`), or `nil` for
+    /// unsigned/test bundles and unresolved build variables.
+    public static func resolvedAppIdentifierPrefix(rawValue: String?) -> String? {
+        guard let rawValue else { return nil }
+        let prefix = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty, !prefix.contains("$("), prefix.hasSuffix(".") else {
+            return nil
+        }
+        return prefix
+    }
+
+    /// Resolves `<TeamID>.icu.nahida.cpaquota.shared` when the bundle was signed
+    /// with an App Identifier Prefix. Returns `nil` in unsigned CI/test builds.
+    public static func resolvedKeychainAccessGroup(bundle: Bundle = .main) -> String? {
+        resolvedKeychainAccessGroup(
+            rawPrefix: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String
+        )
+    }
+
+    /// Testable overload for shared group resolution.
+    public static func resolvedKeychainAccessGroup(rawPrefix: String?) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(rawValue: rawPrefix) else {
+            return nil
+        }
+        return prefix + keychainAccessGroupSuffix
+    }
+
+    /// Resolves the main app's private default Keychain access group. Extension
+    /// bundles deliberately receive `nil` so they cannot target private items.
+    public static func resolvedPrivateKeychainAccessGroup(bundle: Bundle = .main) -> String? {
+        resolvedPrivateKeychainAccessGroup(
+            rawPrefix: bundle.object(forInfoDictionaryKey: appIdentifierPrefixInfoKey) as? String,
+            bundleIdentifier: bundle.bundleIdentifier
+        )
+    }
+
+    /// Testable overload for private group resolution.
+    public static func resolvedPrivateKeychainAccessGroup(rawPrefix: String?, bundleIdentifier: String?) -> String? {
+        guard bundleIdentifier == mainAppBundleIdentifier,
+              let prefix = resolvedAppIdentifierPrefix(rawValue: rawPrefix) else {
+            return nil
+        }
+        return prefix + mainAppBundleIdentifier
+    }
+
+    /// Routes only client API key accounts to the shared group. Other accounts
+    /// (notably search provider keys) stay in the main app's private group.
+    public static func keychainAccessGroupPlan(
+        for account: String,
+        accessGroup: String?,
+        legacyAccessGroup: String?,
+        sharedAccountPrefix: String?
+    ) -> KeychainAccessGroupPlan {
+        if let sharedAccountPrefix, !account.hasPrefix(sharedAccountPrefix) {
+            return KeychainAccessGroupPlan(primaryGroup: legacyAccessGroup, legacyMigrationGroup: nil)
+        }
+        let migrationGroup: String?
+        if let legacyAccessGroup, legacyAccessGroup != accessGroup {
+            migrationGroup = legacyAccessGroup
+        } else {
+            migrationGroup = nil
+        }
+        return KeychainAccessGroupPlan(primaryGroup: accessGroup, legacyMigrationGroup: migrationGroup)
+    }
+}
+
 /// Stores arbitrary chat credentials (client API keys, search provider keys)
 /// under caller-chosen account names. Values are opaque secrets to the store.
 public protocol ChatSecretStore: Sendable {
@@ -32,13 +120,118 @@ public actor MemorySecretStore: ChatSecretStore {
 #if canImport(Security)
 public actor KeychainSecretStore: ChatSecretStore {
     private let service: String
+    private let accessGroup: String?
+    private let legacyAccessGroup: String?
+    private let sharedAccountPrefix: String?
 
-    public init(service: String = "CPAQuotaKit.ChatCredentials") {
+    public init(
+        service: String = "CPAQuotaKit.ChatCredentials",
+        accessGroup: String? = nil,
+        legacyAccessGroup: String? = nil,
+        sharedAccountPrefix: String? = nil
+    ) {
         self.service = service
+        self.accessGroup = accessGroup
+        self.legacyAccessGroup = legacyAccessGroup
+        self.sharedAccountPrefix = sharedAccountPrefix
+    }
+
+    /// Shares only client API keys with extensions. Search provider keys remain
+    /// targeted at the main app's private group, with unsigned/default Keychain
+    /// access as the compatibility fallback.
+    public static var sharedDefault: KeychainSecretStore {
+        KeychainSecretStore(
+            accessGroup: CPAQuotaSharedStorage.resolvedKeychainAccessGroup(),
+            legacyAccessGroup: CPAQuotaSharedStorage.resolvedPrivateKeychainAccessGroup(),
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
     }
 
     public func loadSecret(account: String) async throws -> String? {
-        var query = baseQuery(account: account)
+        let plan = accessGroupPlan(for: account)
+        if let primaryGroup = plan.primaryGroup {
+            switch try loadSingle(account: account, accessGroup: primaryGroup) {
+            case .found(let value):
+                return value
+            case .notFound:
+                if let legacyGroup = plan.legacyMigrationGroup {
+                    switch try loadSingle(account: account, accessGroup: legacyGroup) {
+                    case .found(let legacyValue):
+                        if (try? saveSingle(legacyValue, account: account, accessGroup: primaryGroup)) == true {
+                            _ = try? deleteSingle(account: account, accessGroup: legacyGroup)
+                        }
+                        return legacyValue
+                    case .notFound, .missingEntitlement:
+                        return nil
+                    }
+                }
+                return nil
+            case .missingEntitlement:
+                break
+            }
+        }
+        switch try loadSingle(account: account, accessGroup: nil) {
+        case .found(let value):
+            return value
+        case .notFound:
+            return nil
+        case .missingEntitlement:
+            throw CPAError(.secureStorageUnavailable)
+        }
+    }
+
+    public func saveSecret(_ value: String, account: String) async throws {
+        let plan = accessGroupPlan(for: account)
+        if let primaryGroup = plan.primaryGroup {
+            if try saveSingle(value, account: account, accessGroup: primaryGroup) {
+                if let legacyGroup = plan.legacyMigrationGroup {
+                    _ = try? deleteSingle(account: account, accessGroup: legacyGroup)
+                }
+                return
+            }
+        }
+        guard try saveSingle(value, account: account, accessGroup: nil) else {
+            throw CPAError(.secureStorageUnavailable)
+        }
+    }
+
+    public func removeSecret(account: String) async throws {
+        let plan = accessGroupPlan(for: account)
+        var deletedAnyGroup = false
+        if let primaryGroup = plan.primaryGroup {
+            if try deleteSingle(account: account, accessGroup: primaryGroup) {
+                deletedAnyGroup = true
+            }
+        }
+        if let legacyGroup = plan.legacyMigrationGroup {
+            if try deleteSingle(account: account, accessGroup: legacyGroup) {
+                deletedAnyGroup = true
+            }
+        }
+        if !deletedAnyGroup {
+            guard try deleteSingle(account: account, accessGroup: nil) else {
+                throw CPAError(.secureStorageUnavailable)
+            }
+        }
+    }
+
+    private func accessGroupPlan(for account: String) -> CPAQuotaSharedStorage.KeychainAccessGroupPlan {
+        CPAQuotaSharedStorage.keychainAccessGroupPlan(
+            for: account,
+            accessGroup: accessGroup,
+            legacyAccessGroup: legacyAccessGroup,
+            sharedAccountPrefix: sharedAccountPrefix
+        )
+    }
+
+    private enum LoadOutcome {
+        case found(String)
+        case notFound
+        case missingEntitlement
+    }
+
+    private func loadSingle(account: String, accessGroup: String?) throws -> LoadOutcome {
+        var query = baseQuery(account: account, accessGroup: accessGroup)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -50,29 +243,35 @@ public actor KeychainSecretStore: ChatSecretStore {
                   let text = String(data: data, encoding: .utf8) else {
                 throw CPAError(.secureStorageFailure)
             }
-            return text
+            return .found(text)
         case errSecItemNotFound:
-            return nil
+            return .notFound
+        case errSecMissingEntitlement:
+            return .missingEntitlement
         default:
             throw CPAError(.secureStorageFailure, statusCode: Int(status))
         }
     }
 
-    public func saveSecret(_ value: String, account: String) async throws {
+    private func saveSingle(_ value: String, account: String, accessGroup: String?) throws -> Bool {
         let data = Data(value.utf8)
         guard data.count <= 16_384 else { throw CPAError(.secureStorageFailure) }
-        let query = baseQuery(account: account)
+        let query = baseQuery(account: account, accessGroup: accessGroup)
 
         let updateStatus = SecItemUpdate(query as CFDictionary,
                                          updateAttributes(for: data) as CFDictionary)
         switch updateStatus {
         case errSecSuccess:
-            return
+            return true
+        case errSecMissingEntitlement:
+            return false
         case errSecItemNotFound:
-            let addStatus = SecItemAdd(addAttributes(for: account, data: data) as CFDictionary, nil)
+            let addStatus = SecItemAdd(addAttributes(for: account, data: data, accessGroup: accessGroup) as CFDictionary, nil)
             switch addStatus {
             case errSecSuccess:
-                return
+                return true
+            case errSecMissingEntitlement:
+                return false
             case errSecDuplicateItem:
                 // Another store instance created the item after our lookup; retry the update once.
                 let retryStatus = SecItemUpdate(query as CFDictionary,
@@ -80,6 +279,7 @@ public actor KeychainSecretStore: ChatSecretStore {
                 guard retryStatus == errSecSuccess else {
                     throw CPAError(.secureStorageFailure, statusCode: Int(retryStatus))
                 }
+                return true
             default:
                 throw CPAError(.secureStorageFailure, statusCode: Int(addStatus))
             }
@@ -88,19 +288,28 @@ public actor KeychainSecretStore: ChatSecretStore {
         }
     }
 
-    public func removeSecret(account: String) async throws {
-        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
+    private func deleteSingle(account: String, accessGroup: String?) throws -> Bool {
+        let status = SecItemDelete(baseQuery(account: account, accessGroup: accessGroup) as CFDictionary)
+        switch status {
+        case errSecSuccess, errSecItemNotFound:
+            return true
+        case errSecMissingEntitlement:
+            return false
+        default:
             throw CPAError(.secureStorageFailure, statusCode: Int(status))
         }
     }
 
-    private func baseQuery(account: String) -> [String: Any] {
-        [
+    private func baseQuery(account: String, accessGroup: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
     }
 
     private func updateAttributes(for data: Data) -> [String: Any] {
@@ -110,24 +319,47 @@ public actor KeychainSecretStore: ChatSecretStore {
         ]
     }
 
-    private func addAttributes(for account: String, data: Data) -> [String: Any] {
+    private func addAttributes(for account: String, data: Data, accessGroup: String?) -> [String: Any] {
         // Synchronizable defaults to false; omit it so it never combines with ThisDeviceOnly.
-        [
+        var attrs: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
+        if let accessGroup {
+            attrs[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return attrs
     }
 }
 #else
 // No Security framework: refuse secure storage instead of falling back to plaintext.
 public actor KeychainSecretStore: ChatSecretStore {
     private let service: String
+    private let accessGroup: String?
+    private let legacyAccessGroup: String?
+    private let sharedAccountPrefix: String?
 
-    public init(service: String = "CPAQuotaKit.ChatCredentials") {
+    public init(
+        service: String = "CPAQuotaKit.ChatCredentials",
+        accessGroup: String? = nil,
+        legacyAccessGroup: String? = nil,
+        sharedAccountPrefix: String? = nil
+    ) {
         self.service = service
+        self.accessGroup = accessGroup
+        self.legacyAccessGroup = legacyAccessGroup
+        self.sharedAccountPrefix = sharedAccountPrefix
+    }
+
+    public static var sharedDefault: KeychainSecretStore {
+        KeychainSecretStore(
+            accessGroup: CPAQuotaSharedStorage.resolvedKeychainAccessGroup(),
+            legacyAccessGroup: CPAQuotaSharedStorage.resolvedPrivateKeychainAccessGroup(),
+            sharedAccountPrefix: CPAQuotaSharedStorage.sharedClientKeyAccountPrefix
+        )
     }
 
     public func loadSecret(account: String) async throws -> String? {

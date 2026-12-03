@@ -15,7 +15,10 @@ extension ChatWorkspaceModel {
     }
 
     private func performLoad() async {
-        defer { isLoaded = true }
+        defer {
+            isLoaded = true
+            onTranslationSyncNeeded?()
+        }
         let store = persistence
         async let loadedSettings: Result<ChatSettings?, any Error> = {
             do { return .success(try await store.loadSettings()) }
@@ -217,6 +220,7 @@ extension ChatWorkspaceModel {
         case .failure:
             settingsLoadFailed = true
         }
+        onTranslationSyncNeeded?()
     }
 
     private func loadMemoriesFromDisk() async {

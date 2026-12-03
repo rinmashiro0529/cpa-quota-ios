@@ -6,9 +6,13 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CPAQuotaAppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>com.apple.developer.translation-ui-provider.network-access</key>
 	<true/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

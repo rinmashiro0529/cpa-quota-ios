@@ -42,6 +42,7 @@ extension ChatWorkspaceModel {
             }
             guard isCurrent(revision) else { return }
             credentialState = .missingKey
+            onTranslationSyncNeeded?()
             await discoverKeys()
             return
         }
@@ -53,9 +54,11 @@ extension ChatWorkspaceModel {
                 return
             }
             credentialState = .missingKey
+            onTranslationSyncNeeded?()
         } catch {
             guard isCurrent(revision) else { return }
             credentialState = .failed(storageError(error))
+            onTranslationSyncNeeded?()
         }
         await discoverKeys()
     }
@@ -81,6 +84,7 @@ extension ChatWorkspaceModel {
         models = []
         modelListState = .idle
         engine.resetReasoningCapabilities()
+        onTranslationSyncNeeded?()
     }
 
     func advanceCredentialRevision() {
@@ -106,6 +110,7 @@ extension ChatWorkspaceModel {
         activeKey = key
         credentialState = .ready(hint: key.hint, isManual: isManual)
         await refreshModels()
+        onTranslationSyncNeeded?()
     }
 
     public func discoverKeys() async {
@@ -156,6 +161,7 @@ extension ChatWorkspaceModel {
         } catch {
             guard isCurrent(revision) else { return false }
             credentialState = .failed(storageError(error))
+            onTranslationSyncNeeded?()
             return false
         }
         guard isCurrent(revision) else { return false }
@@ -206,6 +212,7 @@ extension ChatWorkspaceModel {
             credentialState = .missingKey
             models = []
             modelListState = .idle
+            onTranslationSyncNeeded?()
         }
     }
 
@@ -255,6 +262,7 @@ extension ChatWorkspaceModel {
             modelListState = .loaded
             engine.resetReasoningCapabilities()
             assignDefaultModelWhereMissing()
+            onTranslationSyncNeeded?()
         } catch let error as CPAError {
             guard isCurrent(revision), catalogRequest == request else { return }
             modelListState = .failed(Self.chatFailure(for: error))
@@ -315,6 +323,21 @@ extension ChatWorkspaceModel {
         return models.first?.id
     }
 
+    /// Model resolved for the system translation extension: uses the dedicated
+    /// `translationModelID` when available, otherwise falls back to the chat default.
+    public var resolvedTranslationModel: CPAModel? {
+        guard modelListState == .loaded else { return nil }
+        if let custom = settings.translationModelID,
+           let matched = models.first(where: { $0.id == custom }) {
+            return matched
+        }
+        if let fallbackID = defaultModelID,
+           let matched = models.first(where: { $0.id == fallbackID }) {
+            return matched
+        }
+        return models.first
+    }
+
     /// Conversations opened before the model list arrived get the default model.
     private func assignDefaultModelWhereMissing() {
         guard let server, let modelID = defaultModelID else { return }
@@ -356,6 +379,7 @@ extension ChatWorkspaceModel {
         } else {
             temporaryRecentModelID = id
         }
+        onTranslationSyncNeeded?()
     }
 
     /// Updates a conversation's reasoning effort and remembers the preference for its active model.
