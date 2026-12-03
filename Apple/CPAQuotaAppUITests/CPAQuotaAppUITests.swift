@@ -1463,7 +1463,9 @@ final class CPAQuotaAppUITests: XCTestCase {
         let preferredX: CGFloat
         if hasAnchor {
             let leadingGutter = before.minX - viewport.minX
-            preferredX = leadingGutter >= 12 ? viewport.minX + leadingGutter / 2 : before.minX + 4
+            // Stay just outside the cell's leading edge (inside the inset-grouped
+            // list margin, not in the landscape Dynamic Island safe-area inset).
+            preferredX = leadingGutter >= 12 ? before.minX - 6 : before.minX + 4
         } else {
             preferredX = viewport.midX
         }
