@@ -729,6 +729,8 @@ final class CPAQuotaAppUITests: XCTestCase {
         expectExists(confirmation, in: app)
         if app.buttons["取消"].exists {
             app.buttons["取消"].tap()
+        } else if app.buttons["Cancel"].exists {
+            app.buttons["Cancel"].tap()
         } else {
             // Compact confirmation popovers can expose only the affirmative action.
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.06, dy: 0.12)).tap()
@@ -736,7 +738,8 @@ final class CPAQuotaAppUITests: XCTestCase {
         XCTAssertFalse(confirmation.exists)
         XCTAssertTrue(element("ui-test.chat.counts", in: app).label.contains("生成请求 1"))
         regenerate.tap()
-        app.buttons["确认重新生成"].tap()
+        expectExists(confirmation, in: app)
+        confirmation.tap()
         expectExists(element("chat.stop", in: app), in: app)
         // The Stop button tracks the workspace task. The engine increments its
         // counter on a later main-actor turn, after the request actually starts.
