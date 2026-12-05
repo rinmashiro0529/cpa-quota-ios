@@ -1,6 +1,5 @@
 import Foundation
 import CPAQuotaKit
-import CPAQuotaChat
 
 public enum TranslationPromptBuilder {
     public static let defaultBaseInstruction =
@@ -104,7 +103,7 @@ public enum TranslationPromptBuilder {
         apiKey: CPAClientAPIKey,
         selectedModel: CPAModel? = nil,
         nonce: String? = nil
-    ) -> ChatEngineRequest? {
+    ) -> TranslationRequest? {
         guard !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let token = resolvedNonce(nonce)
         let trimmedInstruction = customInstruction?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,7 +113,7 @@ public enum TranslationPromptBuilder {
         } else {
             effectiveCustomInstruction = nil
         }
-        return ChatEngineRequest(
+        return TranslationRequest(
             baseURL: configuration.inferenceBaseURL,
             apiKey: apiKey,
             modelID: selectedModel?.id ?? configuration.modelID,
@@ -127,14 +126,11 @@ public enum TranslationPromptBuilder {
                 defaultInstruction: configuration.defaultInstruction,
                 nonce: token
             ),
-            history: [],
             prompt: userPrompt(
                 sourceText: sourceText,
                 customInstruction: effectiveCustomInstruction,
                 nonce: token
-            ),
-            images: [],
-            reasoningEffort: .off
+            )
         )
     }
 
@@ -142,7 +138,7 @@ public enum TranslationPromptBuilder {
         parsed: ParsedTranslationInput,
         configuration: TranslationSharedConfiguration,
         apiKey: CPAClientAPIKey
-    ) -> ChatEngineRequest? {
+    ) -> TranslationRequest? {
         buildRequest(
             sourceText: parsed.sourceText,
             source: .auto,

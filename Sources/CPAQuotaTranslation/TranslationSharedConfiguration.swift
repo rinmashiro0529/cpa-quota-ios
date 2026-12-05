@@ -1,7 +1,5 @@
 import Foundation
 import CPAQuotaKit
-import CPAQuotaDesign
-import CPAQuotaChat
 
 public enum TranslationSharedConfigError: Error, Equatable, Sendable {
     case sharedContainerUnavailable
@@ -22,7 +20,8 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
     public let modelOwnedBy: String?
     public let availableModels: [CPAModel]
     public let defaultInstruction: String
-    public let themeMode: CPAThemeMode
+    /// Raw v1 preference; the presentation layer decides how to display unknown values.
+    public let themeMode: String
     public let updatedAt: Date
 
     public init(
@@ -31,7 +30,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
         modelOwnedBy: String? = nil,
         availableModels: [CPAModel] = [],
         defaultInstruction: String = TranslationPromptBuilder.defaultBaseInstruction,
-        themeMode: CPAThemeMode = .system,
+        themeMode: String = "system",
         updatedAt: Date = Date()
     ) throws {
         let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,7 +94,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
     }
 
     public var apiKeyAccount: String {
-        ChatSecrets.clientAPIKeyAccount(for: server)
+        CPAQuotaSharedStorage.sharedClientKeyAccountPrefix + server.identifier
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -114,7 +113,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
             availableModels: container.decodeIfPresent([CPAModel].self, forKey: .availableModels) ?? [],
             defaultInstruction: container.decodeIfPresent(String.self, forKey: .defaultInstruction)
                 ?? TranslationPromptBuilder.defaultBaseInstruction,
-            themeMode: container.decodeIfPresent(CPAThemeMode.self, forKey: .themeMode) ?? .system,
+            themeMode: container.decodeIfPresent(String.self, forKey: .themeMode) ?? "system",
             updatedAt: container.decode(Date.self, forKey: .updatedAt)
         )
     }

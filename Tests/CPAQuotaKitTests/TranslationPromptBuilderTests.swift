@@ -1,8 +1,10 @@
 import Foundation
 import Testing
 import CPAQuotaKit
-import CPAQuotaChat
-import CPAQuotaTranslation
+@testable import CPAQuotaTranslation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 private func occurrenceCount(of needle: String, in text: String) -> Int {
     guard !needle.isEmpty else { return 0 }
@@ -30,7 +32,7 @@ private func makePromptRequest(
     customInstruction: String? = nil,
     defaultInstruction: String = TranslationPromptBuilder.defaultBaseInstruction,
     nonce: String? = nil
-) throws -> ChatEngineRequest {
+) throws -> TranslationRequest {
     let server = try CPAServer(baseURL: "https://cpa.example.com")
     let key = try #require(CPAClientAPIKey("sk-test-1234"))
     let config = try TranslationSharedConfiguration(
@@ -52,9 +54,120 @@ private func makePromptRequest(
     )
 }
 
+private enum TranslationTransportTerminal: Sendable {
+    case finish
+    case failNetwork
+    case cancel
+}
+
+private struct TranslationTransportResponse: Sendable {
+    var statusCode: Int
+    var retryAfter: String? = nil
+    var body: String = ""
+    var terminal: TranslationTransportTerminal = .finish
+}
+
+private final class ScriptedTranslationTransport: TranslationTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private let responses: [TranslationTransportResponse]
+    private var openedRequests: [URLRequest] = []
+
+    init(responses: [TranslationTransportResponse]) {
+        self.responses = responses
+    }
+
+    var requests: [URLRequest] {
+        lock.withLock { openedRequests }
+    }
+
+    func open(_ request: URLRequest) -> TranslationHTTPExchange {
+        let response = lock.withLock { () -> TranslationTransportResponse in
+            openedRequests.append(request)
+            let index = openedRequests.count - 1
+            guard index < responses.count else {
+                return TranslationTransportResponse(statusCode: 500, body: #"{"error":"unexpected request"}"#)
+            }
+            return responses[index]
+        }
+        let (events, continuation) = AsyncThrowingStream<TranslationHTTPEvent, any Error>.makeStream()
+        let task = Task {
+            continuation.yield(.response(statusCode: response.statusCode, retryAfter: response.retryAfter))
+            if !response.body.isEmpty {
+                continuation.yield(.bytes(Data(response.body.utf8)))
+            }
+            switch response.terminal {
+            case .finish:
+                continuation.finish()
+            case .failNetwork:
+                continuation.finish(throwing: URLError(.networkConnectionLost))
+            case .cancel:
+                continuation.finish(throwing: CancellationError())
+            }
+        }
+        continuation.onTermination = { @Sendable _ in task.cancel() }
+        return TranslationHTTPExchange(events: events, cancel: { task.cancel() })
+    }
+}
+
+private func makeTranslationEngineRequest(
+    modelID: String = "gpt-4.1-mini",
+    modelOwnedBy: String? = nil
+) throws -> TranslationRequest {
+    let key = try #require(CPAClientAPIKey("sk-test-1234"))
+    return TranslationRequest(
+        baseURL: try #require(URL(string: "https://cpa.example.com/v1")),
+        apiKey: key,
+        modelID: modelID,
+        modelOwnedBy: modelOwnedBy,
+        instructions: "system instructions",
+        prompt: "user prompt"
+    )
+}
+
+private func translationRequestJSONObject(_ request: URLRequest) throws -> [String: Any] {
+    let object = try #require(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+    return object
+}
+
+private func collectTranslationEvents(
+    _ stream: AsyncThrowingStream<TranslationStreamEvent, any Error>
+) async -> (events: [TranslationStreamEvent], failure: TranslationFailure?) {
+    var events: [TranslationStreamEvent] = []
+    do {
+        for try await event in stream {
+            events.append(event)
+        }
+        return (events, nil)
+    } catch let failure as TranslationFailure {
+        return (events, failure)
+    } catch {
+        Issue.record("Unexpected non-TranslationFailure error: \(error)")
+        return (events, nil)
+    }
+}
+
+private final class TranslationRedirectCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var called = false
+    private var redirected: URLRequest?
+
+    func record(_ request: URLRequest?) {
+        lock.lock()
+        called = true
+        redirected = request
+        lock.unlock()
+    }
+
+    func snapshot() -> (called: Bool, redirected: URLRequest?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (called, redirected)
+    }
+}
+
 @Suite("Translation prompt builder")
 struct TranslationPromptBuilderTests {
-    @Test func buildsDefaultRequestWithReasoningOff() throws {
+    @Test func buildsDefaultRequestForPureTranslation() throws {
         let server = try CPAServer(baseURL: "https://cpa.example.com")
         let key = try #require(CPAClientAPIKey("sk-test-1234"))
         let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
@@ -65,8 +178,6 @@ struct TranslationPromptBuilderTests {
         )
         #expect(request.baseURL.absoluteString == "https://cpa.example.com/v1")
         #expect(request.modelID == "gpt-4.1-mini")
-        #expect(request.reasoningEffort == .off)
-        #expect(request.history.isEmpty)
         #expect(request.instructions.contains("<default_rule>"))
         #expect(request.prompt.contains("<text>"))
         #expect(request.prompt.contains("<source_text_"))
@@ -135,7 +246,6 @@ struct TranslationPromptBuilderTests {
                 style: testCase.style,
                 nonce: "style01"
             )
-            #expect(request.reasoningEffort == .off)
             #expect(request.instructions.contains("源语言：\(testCase.expectedSource)"))
             #expect(
                 request.instructions.contains(
@@ -196,5 +306,366 @@ struct TranslationPromptBuilderTests {
         let parsed = TranslationInputParser.parse("//翻译到日语")
 
         #expect(TranslationPromptBuilder.buildRequest(parsed: parsed, configuration: config, apiKey: key) == nil)
+    }
+}
+
+@Suite("Translation SSE event decoder")
+struct TranslationEventDecoderTests {
+    @Test func openAIDecoderHandlesCJKUTF8AcrossDataChunkBoundaries() throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"你好"}}]}
+
+        data: [DONE]
+
+        """
+        let bytes = Data(sse.utf8)
+        let split = try #require(bytes.firstIndex(of: 0xE4)) + 1
+        #expect(split < bytes.count)
+
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: false) { events.append($0) }
+        try decoder.consume(Data(bytes.prefix(split)))
+        try decoder.consume(Data(bytes.suffix(from: split)))
+        try decoder.finish()
+
+        #expect(events == [.text("你好")])
+        #expect(decoder.done)
+    }
+
+    @Test func thinkTagsSplitAcrossTextDeltasRouteReasoningAndAreStripped() throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"before<thi"}}]}
+
+        data: {"choices":[{"delta":{"content":"nk>hidden</th"}}]}
+
+        data: {"choices":[{"delta":{"content":"ink>after"}}]}
+
+        data: [DONE]
+
+        """
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: false) { events.append($0) }
+
+        try decoder.consume(Data(sse.utf8))
+        try decoder.finish()
+
+        #expect(events == [.text("before"), .reasoning("hidden"), .text("after")])
+        #expect(decoder.done)
+    }
+
+    @Test func openAIPrematureEOFAfterTextDeltaIsStreamInterrupted() throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"partial"}}]}
+
+        """
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: false) { events.append($0) }
+        try decoder.consume(Data(sse.utf8))
+
+        do {
+            try decoder.finish()
+            Issue.record("Expected premature OpenAI EOF to throw streamInterrupted")
+        } catch let failure as TranslationFailure {
+            #expect(failure == .streamInterrupted)
+            #expect(failure != .invalidResponse)
+        } catch {
+            Issue.record("Unexpected decoder error: \(error)")
+        }
+        #expect(events == [.text("partial")])
+        #expect(!decoder.done)
+    }
+
+    @Test func anthropicDecoderParsesThinkingAndTextDeltasUntilMessageStop() throws {
+        let sse = """
+        data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"考虑"}}
+
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: true) { events.append($0) }
+
+        try decoder.consume(Data(sse.utf8))
+        try decoder.finish()
+
+        #expect(events == [.reasoning("考虑"), .text("你好")])
+        #expect(decoder.done)
+    }
+
+    @Test func anthropicPrematureEOFWithoutMessageStopIsStreamInterrupted() throws {
+        let sse = """
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}
+
+        """
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: true) { events.append($0) }
+        try decoder.consume(Data(sse.utf8))
+
+        do {
+            try decoder.finish()
+            Issue.record("Expected premature Anthropic EOF to throw streamInterrupted")
+        } catch let failure as TranslationFailure {
+            #expect(failure == .streamInterrupted)
+        } catch {
+            Issue.record("Unexpected decoder error: \(error)")
+        }
+        #expect(events == [.text("partial")])
+        #expect(!decoder.done)
+    }
+}
+
+@Suite("URLSession translation engine")
+struct URLSessionTranslationEngineTests {
+    @Test func openAIHappyPathSendsExpectedRequestAndDecodesIncrementalText() async throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"你"}}]}
+
+        data: {"choices":[{"delta":{"content":"好"}}]}
+
+        data: [DONE]
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 200, body: sse)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest())
+        )
+
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.text("你"), .text("好")])
+        let requests = transport.requests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.url?.absoluteString == "https://cpa.example.com/v1/chat/completions")
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-1234")
+        #expect(request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let body = try translationRequestJSONObject(request)
+        #expect(body["model"] as? String == "gpt-4.1-mini")
+        #expect(body["stream"] as? Bool == true)
+        #expect(body["reasoning_effort"] as? String == "none")
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        #expect(messages.count == 2)
+        #expect(messages[0]["role"] as? String == "system")
+        #expect(messages[0]["content"] as? String == "system instructions")
+        #expect(messages[1]["role"] as? String == "user")
+        #expect(messages[1]["content"] as? String == "user prompt")
+    }
+
+    @Test(arguments: [400, 422])
+    func reasoningParameterRejectionRetriesOnceWithoutReasoningEffort(status: Int) async throws {
+        let rejectionBody = #"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#
+        let sse = """
+        data: {"choices":[{"delta":{"content":"ok"}}]}
+
+        data: [DONE]
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: status, body: rejectionBody),
+            TranslationTransportResponse(statusCode: 200, body: sse)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest())
+        )
+
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.text("ok")])
+        let requests = transport.requests
+        #expect(requests.count == 2)
+        let firstBody = try translationRequestJSONObject(try #require(requests.first))
+        let secondBody = try translationRequestJSONObject(try #require(requests.dropFirst().first))
+        #expect(firstBody["reasoning_effort"] as? String == "none")
+        #expect(!secondBody.keys.contains("reasoning_effort"))
+    }
+
+    @Test func prematureEOFAfterHTTP200DoesNotReplayRequest() async throws {
+        let partialSSE = """
+        data: {"choices":[{"delta":{"content":"partial"}}]}
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 200, body: partialSSE)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest())
+        )
+
+        #expect(observed.events == [.text("partial")])
+        #expect(observed.failure == .streamInterrupted)
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test(arguments: [401, 404, 405, 501])
+    func claudeModelFallsBackToAnthropicMessages(status: Int) async throws {
+        let anthropicSSE = """
+        data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"考虑"}}
+
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: status),
+            TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4", modelOwnedBy: "anthropic"))
+        )
+
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.reasoning("考虑"), .text("你好")])
+        let requests = transport.requests
+        #expect(requests.count == 2)
+        let first = try #require(requests.first)
+        let second = try #require(requests.dropFirst().first)
+        #expect(first.url?.absoluteString == "https://cpa.example.com/v1/chat/completions")
+        #expect(second.url?.absoluteString == "https://cpa.example.com/v1/messages")
+        #expect(second.value(forHTTPHeaderField: "x-api-key") == "sk-test-1234")
+        #expect(second.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
+        #expect(second.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let body = try translationRequestJSONObject(second)
+        #expect(body["model"] as? String == "claude-sonnet-4")
+        #expect(body["stream"] as? Bool == true)
+        #expect(body["system"] as? String == "system instructions")
+        #expect(body["max_tokens"] as? Int == 4096)
+        #expect(!body.keys.contains("reasoning_effort"))
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        #expect(messages.count == 1)
+        #expect(messages[0]["role"] as? String == "user")
+        #expect(messages[0]["content"] as? String == "user prompt")
+    }
+
+    @Test func explicitMessagesValidationErrorFallsBackToAnthropicWire() async throws {
+        let rejectionBody = #"{"error":{"message":"Claude models must use /messages"}}"#
+        let anthropicSSE = """
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 422, body: rejectionBody),
+            TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4", modelOwnedBy: "anthropic"))
+        )
+
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.text("你好")])
+        let requests = transport.requests
+        #expect(requests.count == 2)
+        #expect(requests.last?.url?.absoluteString == "https://cpa.example.com/v1/messages")
+    }
+
+    @Test func httpFailuresMapToTranslationFailureCases() async throws {
+        let cases: [(status: Int, expected: TranslationFailure)] = [
+            (302, .redirectRefused),
+            (401, .unauthorized(statusCode: 401)),
+            (403, .forbidden(statusCode: 403)),
+            (404, .modelUnavailable(statusCode: 404)),
+            (408, .timeout),
+            (504, .timeout),
+            (500, .upstream(statusCode: 500))
+        ]
+
+        for testCase in cases {
+            let transport = ScriptedTranslationTransport(responses: [
+                TranslationTransportResponse(statusCode: testCase.status)
+            ])
+            let engine = URLSessionTranslationEngine(transport: transport)
+            let observed = await collectTranslationEvents(
+                engine.stream(try makeTranslationEngineRequest())
+            )
+
+            #expect(observed.events.isEmpty)
+            #expect(observed.failure == testCase.expected)
+            #expect(transport.requests.count == 1)
+        }
+    }
+
+    @Test func rateLimitFailurePreservesRetryAfterDate() async throws {
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 429, retryAfter: "2")
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest())
+        )
+
+        let failure = try #require(observed.failure)
+        guard case .rateLimited(let retryAfter) = failure else {
+            Issue.record("Expected rateLimited, got \(failure)")
+            return
+        }
+        #expect(retryAfter != nil)
+        #expect(observed.events.isEmpty)
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test func cancellationMapsToCancelledFailure() async throws {
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 200, terminal: .cancel)
+        ])
+        let engine = URLSessionTranslationEngine(transport: transport)
+
+        let observed = await collectTranslationEvents(
+            engine.stream(try makeTranslationEngineRequest())
+        )
+
+        #expect(observed.failure == .cancelled)
+        #expect(observed.events.isEmpty)
+    }
+
+    @Test func redirectRefusingDelegateRefusesRedirectWithoutNetworking() throws {
+        let (_, continuation) = AsyncThrowingStream<TranslationHTTPEvent, any Error>.makeStream()
+        let delegate = RedirectRefusingDelegate(continuation)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let url = try #require(URL(string: "https://cpa.example.com/v1/chat/completions"))
+        let task = session.dataTask(with: url)
+        let response = try #require(
+            HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": "https://attacker.example/v1/chat/completions"]
+            )
+        )
+        let redirectRequest = URLRequest(url: try #require(URL(string: "https://attacker.example/v1/chat/completions")))
+        let capture = TranslationRedirectCapture()
+
+        delegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: redirectRequest
+        ) { request in
+            capture.record(request)
+        }
+
+        let snapshot = capture.snapshot()
+        #expect(snapshot.called)
+        #expect(snapshot.redirected == nil)
     }
 }

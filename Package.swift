@@ -33,11 +33,7 @@ let package = Package(
             .product(name: "AnyLanguageModel", package: "AnyLanguageModel"),
             .product(name: "HTTPTypes", package: "swift-http-types")
         ]),
-        .target(name: "CPAQuotaTranslation", dependencies: [
-            "CPAQuotaKit",
-            "CPAQuotaDesign",
-            "CPAQuotaChat"
-        ]),
+        .target(name: "CPAQuotaTranslation", dependencies: ["CPAQuotaKit"]),
         .target(name: "CPAQuotaUI", dependencies: [
             "CPAQuotaKit",
             "CPAQuotaDesign",

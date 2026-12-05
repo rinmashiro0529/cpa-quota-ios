@@ -748,56 +748,46 @@ struct ChatTextEditorView: View {
     }
 }
 
-private struct SandboxPillButtonStyle: ButtonStyle {
-    let backgroundColor: Color
-    let foregroundColor: Color
-    let borderColor: Color?
-    let fontWeight: Font.Weight
-    let reduceMotion: Bool
+/// Primary sandbox CTA: Liquid Glass on iOS 26 / macOS 26, a capsule
+/// bordered-prominent button before that. Dark ink is the readable pairing on
+/// the terracotta fill in both appearances.
+private struct SandboxProminentButtonModifier: ViewModifier {
+    @Environment(\.brandPalette) private var palette
 
-    func makeBody(configuration: Configuration) -> some View {
-        StyledBody(
-            configuration: configuration,
-            backgroundColor: backgroundColor,
-            foregroundColor: foregroundColor,
-            borderColor: borderColor,
-            fontWeight: fontWeight,
-            reduceMotion: reduceMotion
-        )
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .buttonStyle(.glassProminent)
+                .tint(palette.accent)
+                .foregroundStyle(Color.white)
+                .controlSize(.large)
+        } else {
+            content
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(palette.accent)
+                .foregroundStyle(Color.white)
+                .controlSize(.large)
+        }
     }
+}
 
-    private struct StyledBody: View {
-        let configuration: Configuration
-        let backgroundColor: Color
-        let foregroundColor: Color
-        let borderColor: Color?
-        let fontWeight: Font.Weight
-        let reduceMotion: Bool
-        @Environment(\.isEnabled) private var isEnabled
+private struct SandboxSecondaryButtonModifier: ViewModifier {
+    @Environment(\.brandPalette) private var palette
 
-        var body: some View {
-            configuration.label
-                .font(.body.weight(fontWeight))
-                .foregroundStyle(isEnabled ? foregroundColor : foregroundColor.opacity(0.68))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 16)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(
-                    isEnabled ? backgroundColor : backgroundColor.opacity(0.42),
-                    in: Capsule()
-                )
-                .overlay {
-                    if let borderColor {
-                        Capsule()
-                            .strokeBorder(borderColor, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
-                .opacity(configuration.isPressed ? 0.84 : 1)
-                .scaleEffect(configuration.isPressed && !reduceMotion ? 0.985 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: configuration.isPressed)
-                .contentShape(Capsule())
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content
+                .buttonStyle(.glass)
+                .controlSize(.large)
+        } else {
+            content
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .foregroundStyle(palette.textPrimary)
+                .controlSize(.large)
         }
     }
 }
@@ -826,9 +816,13 @@ private struct InAppTranslationSandboxSheet: View {
         readiness: CPAQuotaSession.SystemTranslationReadiness?
     ) {
         self.readiness = readiness
+        // Frame-0 hydration: the sample text, saved preferences and model are
+        // resolved before the first render, so the sheet never flashes empty.
         _controller = State(initialValue: TranslationSessionController(
             configStore: configStore,
-            preferencesStore: SharedTranslationPreferencesStore()
+            preferencesStore: SharedTranslationPreferencesStore(),
+            initialText: Self.sampleText,
+            allowsInlineDirectives: true
         ))
     }
 
@@ -864,7 +858,7 @@ private struct InAppTranslationSandboxSheet: View {
         }
         .task {
             userScrolledUp = false
-            await controller.loadAndStart(initialText: Self.sampleText, allowsInlineDirectives: true)
+            await controller.startHydratedTranslation()
         }
         .onChange(of: controller.phase) { oldPhase, newPhase in
             if case .streaming = newPhase {
@@ -934,7 +928,7 @@ private struct InAppTranslationSandboxSheet: View {
                     .frame(minWidth: 28, minHeight: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .accessibilityLabel("交换源语言与目标语言")
 
             targetLanguageMenu
@@ -974,7 +968,7 @@ private struct InAppTranslationSandboxSheet: View {
         } label: {
             languageMenuLabel(controller.sourceLanguage.displayName)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityLabel("源语言：\(controller.sourceLanguage.displayName)")
     }
 
@@ -1007,7 +1001,7 @@ private struct InAppTranslationSandboxSheet: View {
         } label: {
             languageMenuLabel(controller.targetLanguage.displayName)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityLabel("目标语言：\(controller.targetLanguage.displayName)")
     }
 
@@ -1074,7 +1068,7 @@ private struct InAppTranslationSandboxSheet: View {
             .frame(minHeight: 32)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .accessibilityLabel("翻译风格：\(controller.styleMode.displayName)")
     }
 
@@ -1142,7 +1136,7 @@ private struct InAppTranslationSandboxSheet: View {
                             .frame(minWidth: 24, minHeight: 24)
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .accessibilityLabel("清除指令并重新试翻")
                 }
                 .padding(.horizontal, 9)
@@ -1331,7 +1325,8 @@ private struct InAppTranslationSandboxSheet: View {
                                     .frame(minWidth: 34, minHeight: 34)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .contentTransition(.symbolEffect(.replace))
                             .accessibilityLabel(copiedRecently ? "已复制译文" : "复制译文")
                         }
 
@@ -1345,7 +1340,7 @@ private struct InAppTranslationSandboxSheet: View {
                                     .frame(minWidth: 34, minHeight: 34)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                             .accessibilityLabel("重新试翻")
                         }
 
@@ -1387,7 +1382,7 @@ private struct InAppTranslationSandboxSheet: View {
                 .frame(minHeight: 34)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .accessibilityLabel("切换翻译模型，当前：\(activeID)")
         } else if let activeID = activeModelID {
             Text(activeID)
@@ -1402,27 +1397,12 @@ private struct InAppTranslationSandboxSheet: View {
     // MARK: - Bottom Action Bar
 
     private var actionBar: some View {
-        let primaryStyle = SandboxPillButtonStyle(
-            backgroundColor: palette.accent,
-            foregroundColor: Color.white,
-            borderColor: nil,
-            fontWeight: .semibold,
-            reduceMotion: reduceMotion
-        )
-        let secondaryStyle = SandboxPillButtonStyle(
-            backgroundColor: palette.insetSurface,
-            foregroundColor: palette.textPrimary,
-            borderColor: contrast == .increased ? palette.textSecondary : nil,
-            fontWeight: .medium,
-            reduceMotion: reduceMotion
-        )
-
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             if controller.isStreaming {
                 Button("停止生成") {
                     controller.stopStreaming()
                 }
-                .buttonStyle(secondaryStyle)
+                .modifier(SandboxSecondaryButtonModifier())
             } else {
                 Button(primaryActionTitle) {
                     if isUnconfiguredPhase {
@@ -1437,7 +1417,7 @@ private struct InAppTranslationSandboxSheet: View {
                         submitDraft()
                     }
                 }
-                .buttonStyle(primaryStyle)
+                .modifier(SandboxProminentButtonModifier())
                 .disabled(!isUnconfiguredPhase && !controller.hasSendableEditedDraft)
             }
         }
@@ -1528,16 +1508,34 @@ private struct InAppTranslationSandboxSheet: View {
         }
     }
 
-    private func failureMessage(_ failure: ChatFailure) -> String {
+    private func failureMessage(_ failure: TranslationFailure) -> String {
         switch failure {
-        case .missingAPIKey, .unauthorized: "API Key 无效或未授权，请检查对话设置。"
-        case .forbidden: "当前 API Key 无权访问该模型。"
-        case .modelUnavailable, .missingModel: "所选翻译模型不可用，请更换翻译模型。"
-        case .rateLimited: "上游触发限流，请稍后重试。"
-        case .timeout: "请求超时，请重试。"
-        case .network, .streamInterrupted: "网络连接中断，请重试。"
-        case .invalidResponse: "模型未返回有效译文，请重试或切换其他翻译模型。"
-        default: "翻译请求未能完成，请重试。"
+        case .unauthorized:
+            "API Key 无效或未授权，请检查对话设置。"
+        case .forbidden:
+            "当前 API Key 无权访问该模型。"
+        case .modelUnavailable:
+            "所选翻译模型不可用，请更换翻译模型。"
+        case .rateLimited(let retryAfter):
+            if let retryAfter, retryAfter > Date() {
+                let seconds = max(1, Int(retryAfter.timeIntervalSinceNow.rounded(.up)))
+                return "上游触发限流，请在约 \(seconds) 秒后重试。"
+            }
+            return "上游触发限流，请稍后重试。"
+        case .upstream(let statusCode):
+            "翻译服务暂时异常（HTTP \(statusCode)），请稍后重试。"
+        case .redirectRefused:
+            "翻译服务地址被重定向，已拒绝连接。请检查服务配置。"
+        case .timeout:
+            "请求超时，请重试。"
+        case .network:
+            "网络连接失败，请检查网络后重试。"
+        case .streamInterrupted:
+            "传输中断，已保留已生成的内容。请重试。"
+        case .invalidResponse:
+            "模型未返回有效译文，请重试或切换其他翻译模型。"
+        case .cancelled:
+            "翻译已取消。"
         }
     }
 }

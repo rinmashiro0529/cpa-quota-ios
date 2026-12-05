@@ -1,7 +1,6 @@
 import Foundation
 import Testing
 import CPAQuotaKit
-import CPAQuotaDesign
 import CPAQuotaTranslation
 
 @Suite("Shared translation configuration store")
@@ -20,7 +19,7 @@ struct TranslationSharedConfigTests {
             modelID: "claude-sonnet-4",
             modelOwnedBy: "anthropic",
             defaultInstruction: "译为简明中文",
-            themeMode: .dark,
+            themeMode: "dark",
             updatedAt: Date(timeIntervalSince1970: 1_760_000_000)
         )
         try store.write(config)
@@ -32,11 +31,69 @@ struct TranslationSharedConfigTests {
         #expect(store.read() == nil)
     }
 
+    @Test func themeModeRoundTripsLegacyAndUnknownStrings() throws {
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+
+        for themeMode in ["dark", "light", "system", "future-unknown-theme"] {
+            let config = try TranslationSharedConfiguration(
+                server: server,
+                modelID: "gpt-4.1-mini",
+                themeMode: themeMode,
+                updatedAt: Date(timeIntervalSince1970: 1_760_000_000)
+            )
+            let decoded = try decoder.decode(
+                TranslationSharedConfiguration.self,
+                from: try encoder.encode(config)
+            )
+            #expect(decoded.themeMode == themeMode)
+            #expect(decoded == config)
+        }
+    }
+
+    @Test func legacyConfigurationWithoutThemeModeDefaultsToSystem() throws {
+        let legacyJSON = #"{"version":1,"server":{"baseURL":"https://cpa.example.com"},"modelID":"gpt-4.1-mini","modelOwnedBy":"openai","defaultInstruction":"译为中文","updatedAt":1760000000000}"#
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+
+        let decoded = try decoder.decode(TranslationSharedConfiguration.self, from: Data(legacyJSON.utf8))
+
+        #expect(decoded.themeMode == "system")
+    }
+
     @Test func rejectsEmptyModelID() throws {
         let server = try CPAServer(baseURL: "https://cpa.example.com")
         #expect(throws: TranslationSharedConfigError.invalidConfiguration) {
             _ = try TranslationSharedConfiguration(server: server, modelID: "   ")
         }
+    }
+
+    @Test func sharedStoreRejectsOversizedConfigurationAndOversizedFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationConfigOversizedTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let store = SharedTranslationConfigurationStore(directoryURL: dir)
+        let oversizedConfig = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "gpt-4.1-mini",
+            defaultInstruction: String(repeating: "译", count: TranslationSharedConfiguration.maximumEncodedBytes)
+        )
+        #expect(throws: TranslationSharedConfigError.invalidConfiguration) {
+            try store.write(oversizedConfig)
+        }
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent(SharedTranslationConfigurationStore.filename, isDirectory: false)
+        try Data(
+            repeating: 0x20,
+            count: TranslationSharedConfiguration.maximumEncodedBytes + 1
+        ).write(to: fileURL, options: .atomic)
+        #expect(store.read() == nil)
     }
 
     @Test func decodesStoredChatKeyEnvelopeAndRawKey() throws {

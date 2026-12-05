@@ -718,7 +718,7 @@ public final class CPAQuotaSession {
             availableModels: chatWorkspace.models,
             defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
                 ?? TranslationPromptBuilder.defaultBaseInstruction,
-            themeMode: themeMode
+            themeMode: themeMode.rawValue
         ) else {
             try? translationConfigStore.clear()
             return
@@ -736,7 +736,7 @@ public final class CPAQuotaSession {
                    modelOwnedBy: model.ownedBy,
                    availableModels: [],
                    defaultInstruction: config.defaultInstruction,
-                   themeMode: themeMode
+                   themeMode: config.themeMode
                ) {
                 try? translationConfigStore.write(fallbackConfig)
             }

@@ -12,13 +12,13 @@ private enum TranslationStreamTerminal: Sendable {
 }
 
 private struct TranslationStreamPlan: Sendable {
-    var events: [ChatEngineEvent]
+    var events: [TranslationStreamEvent]
     var terminal: TranslationStreamTerminal
     var gateAfterEventCount: Int?
     var gate: TestGate?
 
     init(
-        events: [ChatEngineEvent],
+        events: [TranslationStreamEvent],
         terminal: TranslationStreamTerminal = .finish,
         gateAfterEventCount: Int? = nil,
         gate: TestGate? = nil
@@ -31,24 +31,26 @@ private struct TranslationStreamPlan: Sendable {
 
     static func completing(_ texts: [String]) -> TranslationStreamPlan {
         TranslationStreamPlan(
-            events: texts.map { ChatEngineEvent.snapshot(text: $0, reasoning: nil) },
+            events: texts.map { TranslationStreamEvent.text($0) },
             terminal: .finish
         )
     }
 }
 
-private actor StubTranslationEngine: ChatEngine {
-    private(set) var recordedRequests: [ChatEngineRequest] = []
-    private let responder: @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan
+private actor StubTranslationEngine: TranslationEngine {
+    private(set) var recordedRequests: [TranslationRequest] = []
+    private let responder: @Sendable (TranslationRequest, Int) -> TranslationStreamPlan
     private var firstChunkYielded = false
     private var firstChunkWaiters: [CheckedContinuation<Void, Never>] = []
     private var requestWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var emittedEventCount = 0
+    private var eventWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
-    init(responder: @escaping @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan) {
+    init(responder: @escaping @Sendable (TranslationRequest, Int) -> TranslationStreamPlan) {
         self.responder = responder
     }
 
-    nonisolated func stream(_ request: ChatEngineRequest) -> AsyncThrowingStream<ChatEngineEvent, any Error> {
+    nonisolated func stream(_ request: TranslationRequest) -> AsyncThrowingStream<TranslationStreamEvent, any Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 let index = await self.record(request)
@@ -61,9 +63,8 @@ private actor StubTranslationEngine: ChatEngine {
                     }
                     continuation.yield(event)
                     emittedEvents += 1
-                    if case .snapshot = event {
-                        await self.noteChunkYielded()
-                    }
+                    await self.noteChunkYielded()
+                    await self.noteEventEmitted()
                     if plan.gateAfterEventCount == emittedEvents, let gate = plan.gate {
                         await gate.enter()
                     }
@@ -87,8 +88,6 @@ private actor StubTranslationEngine: ChatEngine {
         }
     }
 
-    func complete(_ request: ChatEngineRequest) async throws -> String { "" }
-
     func waitForFirstChunk() async {
         if firstChunkYielded { return }
         await withCheckedContinuation { continuation in
@@ -111,7 +110,18 @@ private actor StubTranslationEngine: ChatEngine {
         }
     }
 
-    private func record(_ request: ChatEngineRequest) -> Int {
+    func waitForEventCount(_ count: Int) async {
+        if emittedEventCount >= count { return }
+        await withCheckedContinuation { continuation in
+            if emittedEventCount >= count {
+                continuation.resume()
+            } else {
+                eventWaiters.append((count: count, continuation: continuation))
+            }
+        }
+    }
+
+    private func record(_ request: TranslationRequest) -> Int {
         recordedRequests.append(request)
         let ready = requestWaiters.filter { $0.count <= recordedRequests.count }
         requestWaiters.removeAll { $0.count <= recordedRequests.count }
@@ -119,7 +129,7 @@ private actor StubTranslationEngine: ChatEngine {
         return recordedRequests.count
     }
 
-    private func plan(for request: ChatEngineRequest, index: Int) -> TranslationStreamPlan {
+    private func plan(for request: TranslationRequest, index: Int) -> TranslationStreamPlan {
         responder(request, index)
     }
 
@@ -128,6 +138,13 @@ private actor StubTranslationEngine: ChatEngine {
         let waiters = firstChunkWaiters
         firstChunkWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
+    }
+
+    private func noteEventEmitted() {
+        emittedEventCount += 1
+        let ready = eventWaiters.filter { $0.count <= emittedEventCount }
+        eventWaiters.removeAll { $0.count <= emittedEventCount }
+        for waiter in ready { waiter.continuation.resume() }
     }
 }
 
@@ -158,7 +175,7 @@ private struct TranslationControllerFixture {
 private func makeTranslationControllerFixture(
     modelOwnedBy: String? = nil,
     availableModels: [CPAModel] = [],
-    responder: @escaping @Sendable (ChatEngineRequest, Int) -> TranslationStreamPlan
+    responder: @escaping @Sendable (TranslationRequest, Int) -> TranslationStreamPlan
 ) async throws -> TranslationControllerFixture {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("TranslationControllerTest-\(UUID().uuidString)", isDirectory: true)
@@ -195,9 +212,246 @@ private func makeTranslationControllerFixture(
     )
 }
 
+private final class CountingTranslationConfigurationStore: TranslationSharedConfigurationStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private let backing: (any TranslationSharedConfigurationStore)?
+    private var configuration: TranslationSharedConfiguration?
+    private var readCount = 0
+
+    init(configuration: TranslationSharedConfiguration?) {
+        self.backing = nil
+        self.configuration = configuration
+    }
+
+    init(backing: any TranslationSharedConfigurationStore) {
+        self.backing = backing
+    }
+
+    var reads: Int {
+        lock.withLock { readCount }
+    }
+
+    func read() -> TranslationSharedConfiguration? {
+        lock.withLock { readCount += 1 }
+        if let backing { return backing.read() }
+        return lock.withLock { configuration }
+    }
+
+    func write(_ configuration: TranslationSharedConfiguration) throws {
+        if let backing {
+            try backing.write(configuration)
+        } else {
+            lock.withLock { self.configuration = configuration }
+        }
+    }
+
+    func clear() throws {
+        if let backing {
+            try backing.clear()
+        } else {
+            lock.withLock { configuration = nil }
+        }
+    }
+}
+
+private final class CountingTranslationPreferencesStore: TranslationPreferencesStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private let backing: (any TranslationPreferencesStore)?
+    private var preferences: TranslationUserPreferences?
+    private var readCount = 0
+
+    init(preferences: TranslationUserPreferences?) {
+        self.backing = nil
+        self.preferences = preferences
+    }
+
+    init(backing: any TranslationPreferencesStore) {
+        self.backing = backing
+    }
+
+    var reads: Int {
+        lock.withLock { readCount }
+    }
+
+    func read() -> TranslationUserPreferences? {
+        lock.withLock { readCount += 1 }
+        if let backing { return backing.read() }
+        return lock.withLock { preferences }
+    }
+
+    func write(_ preferences: TranslationUserPreferences) throws {
+        if let backing {
+            try backing.write(preferences)
+        } else {
+            lock.withLock { self.preferences = preferences }
+        }
+    }
+
+    func clear() throws {
+        if let backing {
+            try backing.clear()
+        } else {
+            lock.withLock { preferences = nil }
+        }
+    }
+}
+
 @Suite("Translation session controller")
 @MainActor
 struct TranslationSessionControllerTests {
+    @Test func frameZeroInitHydratesPreferencesModelAndStreamingPhaseSynchronously() async throws {
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let defaultModel = CPAModel(id: "gpt-4.1-mini", ownedBy: "base-owner")
+        let overrideModel = CPAModel(id: "claude-sonnet-4", ownedBy: "anthropic")
+        let config = try TranslationSharedConfiguration(
+            server: server,
+            modelID: defaultModel.id,
+            modelOwnedBy: defaultModel.ownedBy,
+            availableModels: [defaultModel, overrideModel]
+        )
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationFrameZeroTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let diskConfigStore = SharedTranslationConfigurationStore(directoryURL: directory)
+        let diskPreferencesStore = SharedTranslationPreferencesStore(directoryURL: directory)
+        try diskConfigStore.write(config)
+        try diskPreferencesStore.write(
+            TranslationUserPreferences(
+                source: .language(.fr),
+                target: .language(.ja),
+                style: .formal,
+                selectedModelID: overrideModel.id,
+                selectedModelServerID: server.identifier,
+                baseConfigModelID: config.modelID
+            )
+        )
+        let configStore = CountingTranslationConfigurationStore(backing: diskConfigStore)
+        let preferencesStore = CountingTranslationPreferencesStore(backing: diskPreferencesStore)
+        let secrets = MemorySecretStore()
+        try await secrets.saveSecret(
+            #"{"v":1,"key":"sk-test-0001","manual":false}"#,
+            account: config.apiKeyAccount
+        )
+        let engine = StubTranslationEngine { _, _ in .completing(["result"]) }
+
+        let controller = TranslationSessionController(
+            configStore: configStore,
+            preferencesStore: preferencesStore,
+            secrets: secrets,
+            engine: engine,
+            initialText: "Bonjour"
+        )
+
+        #expect(controller.sourceText == "Bonjour")
+        #expect(controller.sourceLanguage == .language(.fr))
+        #expect(controller.targetLanguage == .language(.ja))
+        #expect(controller.styleMode == .formal)
+        #expect(controller.activeModelID == overrideModel.id)
+        #expect(controller.phase == .streaming(partialText: ""))
+        #expect(configStore.reads == 1)
+        #expect(preferencesStore.reads == 1)
+
+        await controller.startHydratedTranslation()
+        #expect(configStore.reads == 1)
+        #expect(preferencesStore.reads == 1)
+
+        await engine.waitForRequestCount(1)
+        let requests = await engine.recordedRequests
+        #expect(requests.first?.modelID == overrideModel.id)
+        #expect(requests.first?.modelOwnedBy == overrideModel.ownedBy)
+    }
+
+    @Test func frameZeroInitHydratesMissingConfigurationAndEmptyInputSynchronously() throws {
+        let engine = StubTranslationEngine { _, _ in .completing(["result"]) }
+        let missingController = TranslationSessionController(
+            configStore: CountingTranslationConfigurationStore(configuration: nil),
+            preferencesStore: CountingTranslationPreferencesStore(preferences: nil),
+            secrets: MemorySecretStore(),
+            engine: engine,
+            initialText: "hello"
+        )
+        #expect(missingController.sourceText == "hello")
+        #expect(missingController.phase == .unconfigured(.missingConfiguration))
+
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
+        let emptyController = TranslationSessionController(
+            configStore: CountingTranslationConfigurationStore(configuration: config),
+            preferencesStore: CountingTranslationPreferencesStore(preferences: nil),
+            secrets: MemorySecretStore(),
+            engine: engine,
+            initialText: ""
+        )
+        #expect(emptyController.sourceText.isEmpty)
+        #expect(emptyController.phase == .idle)
+    }
+
+    @Test func firstVisibleDeltaPublishesImmediatelyAndStopFlushesBufferedDeltas() async throws {
+        let gate = TestGate()
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.text("你"), .text("好")],
+                terminal: .hold,
+                gateAfterEventCount: 1,
+                gate: gate
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        await fixture.engine.waitForEventCount(1)
+        let publishedFirst = await waitUntil { fixture.controller.currentResultText == "你" }
+        #expect(publishedFirst)
+        #expect(fixture.controller.isStreaming)
+
+        await gate.open()
+        await fixture.engine.waitForEventCount(2)
+        try? await Task.sleep(for: .milliseconds(5))
+        fixture.controller.stopStreaming()
+
+        #expect(fixture.controller.phase == .stopped(partialText: "你好"))
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+    }
+
+    @Test func incrementalTextDeltasConcatenateIntoCompletedResult() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.text("你"), .text("好"), .text("，世界")],
+                terminal: .finish
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "你好，世界"))
+    }
+
+    @Test func failureFlushesBufferedIncrementalDeltasWithoutLosingCharacters() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.text("你"), .text("好")],
+                terminal: .failNetwork
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let failed = await waitUntil {
+            if case .failed = fixture.controller.phase { return true }
+            return false
+        }
+
+        #expect(failed)
+        #expect(fixture.controller.phase == .failed(failure: .network, partialText: "你好"))
+    }
+
     @Test func loadAndStartTreatsInlineCommentAsVerbatimSource() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
             .completing(["translated"])
@@ -481,9 +735,9 @@ struct TranslationSessionControllerTests {
     }
 
     @Test func emptyOrWhitespaceOnlyCompletionFailsAsInvalidResponse() async throws {
-        let eventSets: [[ChatEngineEvent]] = [
+        let eventSets: [[TranslationStreamEvent]] = [
             [],
-            [.snapshot(text: "  \n\t", reasoning: nil)]
+            [.text("  \n\t")]
         ]
 
         for events in eventSets {
@@ -503,11 +757,11 @@ struct TranslationSessionControllerTests {
         }
     }
 
-    @Test func reasoningOnlySnapshotSetsThinkingOnlyUntilActualTextArrives() async throws {
+    @Test func reasoningOnlyDeltaSetsThinkingOnlyUntilActualTextArrives() async throws {
         let gate = TestGate()
-        let events: [ChatEngineEvent] = [
-            .snapshot(text: "", reasoning: "thinking..."),
-            .snapshot(text: "你好", reasoning: "thinking...")
+        let events: [TranslationStreamEvent] = [
+            .reasoning("thinking..."),
+            .text("你好")
         ]
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(events: events, terminal: .finish, gateAfterEventCount: 1, gate: gate)
@@ -531,8 +785,8 @@ struct TranslationSessionControllerTests {
     }
 
     @Test func reasoningOnlyStreamEndClearsThinkingOnlyAndFailsInvalidResponse() async throws {
-        let events: [ChatEngineEvent] = [
-            .snapshot(text: "", reasoning: "thinking...")
+        let events: [TranslationStreamEvent] = [
+            .reasoning("thinking...")
         ]
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(events: events, terminal: .finish)
@@ -553,7 +807,7 @@ struct TranslationSessionControllerTests {
         let fixture = try await makeTranslationControllerFixture { _, index in
             if index == 1 {
                 return TranslationStreamPlan(
-                    events: [.snapshot(text: "你", reasoning: nil)],
+                    events: [.text("你")],
                     terminal: .hold
                 )
             }
@@ -630,7 +884,7 @@ struct TranslationSessionControllerTests {
     @Test func stoppedPartialAllowsCopyButBlocksBlindReplacement() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(
-                events: [.snapshot(text: "你", reasoning: nil)],
+                events: [.text("你")],
                 terminal: .hold
             )
         }
@@ -651,7 +905,7 @@ struct TranslationSessionControllerTests {
     @Test func failedPartialAllowsCopyButBlocksBlindReplacement() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(
-                events: [.snapshot(text: "你", reasoning: nil)],
+                events: [.text("你")],
                 terminal: .failNetwork
             )
         }
@@ -672,7 +926,7 @@ struct TranslationSessionControllerTests {
     @Test func streamingPartialBlocksReplacement() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(
-                events: [.snapshot(text: "你", reasoning: nil)],
+                events: [.text("你")],
                 terminal: .hold
             )
         }
@@ -1225,6 +1479,39 @@ struct TranslationConfigurationSyncTests {
                 && $0.modelOwnedBy == "custom-owner"
                 && $0.defaultInstruction == "译为日文"
         })
+    }
+
+    @Test func oversizedSharedConfigFallsBackToActiveModelOnlyWrite() async throws {
+        let activeModel = CPAModel(id: "test-model", ownedBy: "active-owner")
+        let fillerModels = (0..<199).map { index in
+            CPAModel(
+                id: String(repeating: "m", count: 240) + "-\(index)",
+                ownedBy: String(repeating: "o", count: 180) + "-\(index)"
+            )
+        }
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(
+                translationEnabled: true,
+                translationModelID: activeModel.id
+            ),
+            rememberInKeychain: true,
+            models: [activeModel] + fillerModels
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let synced = await waitUntil {
+            fixture.configStore.read()?.modelID == activeModel.id
+                && fixture.configStore.read()?.availableModels.isEmpty == true
+        }
+
+        #expect(synced)
+        let written = try #require(fixture.configStore.read())
+        #expect(written.availableModels.isEmpty)
+        #expect(written.selectableModels == [activeModel])
+        #expect(written.modelID == activeModel.id)
+        #expect(written.modelOwnedBy == activeModel.ownedBy)
+        #expect(!fixture.configStore.writes.isEmpty)
+        #expect(fixture.configStore.writes.allSatisfy { $0.availableModels.isEmpty })
     }
 
     @Test func unrememberedConnectionClearsSharedConfig() async throws {

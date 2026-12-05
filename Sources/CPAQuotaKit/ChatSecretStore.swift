@@ -60,34 +60,15 @@ public enum CPAQuotaSharedStorage {
     }
 
 #if canImport(Security)
-    private final class RuntimeProbeCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cachedPrefix: String?
-
-        func load() -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            return cachedPrefix
-        }
-
-        func store(_ prefix: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            cachedPrefix = prefix
-        }
-    }
-
-    private static let runtimeProbeCache = RuntimeProbeCache()
+    // Swift initializes a static let exactly once, including a nil probe result.
+    // Shared and private lookups must not race to create/delete the same probe.
+    private static let runtimeAppIdentifierPrefix = probeRuntimeAppIdentifierPrefix()
     private static let runtimeProbeService = "CPAQuotaKit.KeychainPrefixProbe"
     private static let runtimeProbeAccount = "prefix-probe"
 
     /// Probes the bundle's default Keychain access group. The probe item is
-    /// always deleted; only successful non-nil prefixes are cached.
+    /// always deleted; the credential itself is never cached here.
     private static func probeRuntimeAppIdentifierPrefix() -> String? {
-        if let cachedPrefix = runtimeProbeCache.load() {
-            return cachedPrefix
-        }
-
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: runtimeProbeService,
@@ -126,7 +107,6 @@ public enum CPAQuotaSharedStorage {
               let prefix = extractAppIdentifierPrefix(fromAccessGroup: accessGroup) else {
             return nil
         }
-        runtimeProbeCache.store(prefix)
         return prefix
     }
 #endif
@@ -136,7 +116,7 @@ public enum CPAQuotaSharedStorage {
     private static func runtimeFallbackAppIdentifierPrefix(bundle: Bundle) -> String? {
         guard bundle == .main else { return nil }
 #if canImport(Security)
-        return probeRuntimeAppIdentifierPrefix()
+        return runtimeAppIdentifierPrefix
 #else
         return nil
 #endif

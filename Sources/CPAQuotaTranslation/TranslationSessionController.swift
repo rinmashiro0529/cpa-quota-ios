@@ -1,7 +1,6 @@
 import Foundation
 import Observation
 import CPAQuotaKit
-import CPAQuotaChat
 
 @MainActor
 @Observable
@@ -18,7 +17,7 @@ public final class TranslationSessionController {
         case streaming(partialText: String)
         case stopped(partialText: String)
         case completed(finalText: String)
-        case failed(failure: ChatFailure, partialText: String)
+        case failed(failure: TranslationFailure, partialText: String)
     }
 
     public var sourceText: String = ""
@@ -123,31 +122,34 @@ public final class TranslationSessionController {
         activeModel?.id
     }
 
-    private var trimmedCustomInstruction: String? {
-        let trimmed = customInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private var effectiveParsedInput: ParsedTranslationInput {
+        Self.input(sourceText, customInstruction, usesManualDirectiveParsing)
     }
 
-    private var effectiveParsedInput: ParsedTranslationInput {
-        if usesManualDirectiveParsing {
+    private static func input(_ sourceText: String, _ instruction: String, _ manual: Bool) -> ParsedTranslationInput {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitDirective = trimmed.isEmpty ? nil : trimmed
+        if manual {
             let parsed = TranslationInputParser.parse(sourceText)
             return ParsedTranslationInput(
                 sourceText: parsed.sourceText,
-                customDirective: trimmedCustomInstruction ?? parsed.customDirective
+                customDirective: explicitDirective ?? parsed.customDirective
             )
         }
-        return ParsedTranslationInput(
-            sourceText: sourceText,
-            customDirective: trimmedCustomInstruction
-        )
+        return ParsedTranslationInput(sourceText: sourceText, customDirective: explicitDirective)
     }
 
     private let configStore: any TranslationSharedConfigurationStore
     private let preferencesStore: any TranslationPreferencesStore
-    private let secrets: any ChatSecretStore
-    private let engine: any ChatEngine
+    private let credentials: TranslationCredentialReader
+    private let engine: any TranslationEngine
     @ObservationIgnored private var activeAPIKey: CPAClientAPIKey?
+    @ObservationIgnored private var needsStartup = false
+    @ObservationIgnored private var startupTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var frameTask: Task<Void, Never>?
+    @ObservationIgnored private var activeBuffer: TranslationStreamBuffer?
+    @ObservationIgnored private var lastFrame = ContinuousClock().now
     @ObservationIgnored private var requestGeneration: UInt64 = 0
     @ObservationIgnored private var editSnapshot: (
         sourceText: String,
@@ -158,28 +160,40 @@ public final class TranslationSessionController {
     public init(
         configStore: any TranslationSharedConfigurationStore = SharedTranslationConfigurationStore(),
         preferencesStore: any TranslationPreferencesStore = SharedTranslationPreferencesStore(),
-        secrets: any ChatSecretStore = KeychainSecretStore.sharedDefault,
-        engine: any ChatEngine = AnyLanguageModelChatEngine()
+        secrets: (any ChatSecretStore)? = nil,
+        engine: any TranslationEngine = URLSessionTranslationEngine(),
+        initialText: String? = nil,
+        allowsInlineDirectives: Bool = false
     ) {
         self.configStore = configStore
         self.preferencesStore = preferencesStore
-        self.secrets = secrets
+        self.credentials = TranslationCredentialReader(secrets: secrets)
         self.engine = engine
+        if let initialText {
+            hydrate(initialText: initialText, allowsInlineDirectives: allowsInlineDirectives)
+        }
     }
 
-    /// Loads preferences, shared configuration, and the Keychain API key, then
-    /// starts streaming the input when it is sendable. System-selected text uses
-    /// the default verbatim mode; manual input surfaces can opt into inline
-    /// `//` directive parsing with `allowsInlineDirectives`.
+    deinit {
+        startupTask?.cancel()
+        streamTask?.cancel()
+        frameTask?.cancel()
+    }
+
+    /// Explicit reload (e.g. another system selection, or the app's manual sandbox).
     public func loadAndStart(initialText: String, allowsInlineDirectives: Bool = false) async {
+        hydrate(initialText: initialText, allowsInlineDirectives: allowsInlineDirectives)
+        await startHydratedTranslation()
+    }
+
+    private func hydrate(initialText: String, allowsInlineDirectives: Bool) {
         cancelActiveStream(markStopped: false)
+        activeAPIKey = nil
         selectedModelID = nil
         let preferences = preferencesStore.read()
-        if let preferences {
-            sourceLanguage = preferences.source
-            targetLanguage = preferences.target
-            styleMode = preferences.style
-        }
+        sourceLanguage = preferences?.source ?? .auto
+        targetLanguage = preferences?.target ?? .smartZhEn
+        styleMode = preferences?.style ?? .standard
         sourceText = initialText
         customInstruction = ""
         usesManualDirectiveParsing = allowsInlineDirectives
@@ -189,7 +203,6 @@ public final class TranslationSessionController {
 
         guard let config = configStore.read() else {
             configuration = nil
-            activeAPIKey = nil
             phase = .unconfigured(.missingConfiguration)
             return
         }
@@ -202,26 +215,51 @@ public final class TranslationSessionController {
             selectedModelID = persistedModelID
         }
 
-        do {
-            let stored = try await secrets.loadSecret(account: config.apiKeyAccount)
-            guard !Task.isCancelled else { return }
-            guard let stored, let key = TranslationClientKeyDecoder.decode(stored) else {
-                activeAPIKey = nil
-                phase = .unconfigured(.missingAPIKey)
+        needsStartup = true
+        phase = hasSendableSource ? .streaming(partialText: "") : .idle
+    }
+
+    /// Starts the already-hydrated input once, without reading either shared file again.
+    /// Returns after credential lookup and stream launch, not after the network response.
+    public func startHydratedTranslation() async {
+        guard needsStartup, let configuration, !Task.isCancelled else { return }
+        let task = loadCredentialsAndSubmit(configuration)
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func loadCredentialsAndSubmit(_ config: TranslationSharedConfiguration) -> Task<Void, Never> {
+        if let startupTask { return startupTask }
+        needsStartup = false
+        let generation = requestGeneration
+        let reader = credentials
+        let task = Task { @MainActor [weak self] in
+            let result: Result<CPAClientAPIKey?, any Error>
+            do { result = .success(try await reader.read(account: config.apiKeyAccount)) }
+            catch { result = .failure(error) }
+            guard let self, generation == self.requestGeneration else { return }
+            startupTask = nil
+            guard !Task.isCancelled else {
+                cancelActiveStream(markStopped: true)
                 return
             }
-            activeAPIKey = key
-        } catch {
-            activeAPIKey = nil
-            phase = .unconfigured(.storageFailure)
-            return
+            switch result {
+            case .success(let key?):
+                activeAPIKey = key
+                // Opening the editor during credential lookup must not submit an unaccepted draft.
+                let input = editSnapshot.map {
+                    Self.input($0.sourceText, $0.customInstruction, $0.usesManualDirectiveParsing)
+                } ?? effectiveParsedInput
+                startStream(config, key: key, input: input, keepEditing: isEditingInput)
+            case .success(nil): phase = .unconfigured(.missingAPIKey)
+            case .failure: phase = .unconfigured(.storageFailure)
+            }
         }
-
-        if hasSendableSource {
-            submitCurrentTranslation()
-        } else {
-            phase = .idle
-        }
+        startupTask = task
+        return task
     }
 
     /// Opens edit mode and snapshots the values that Cancel must restore. An
@@ -352,19 +390,23 @@ public final class TranslationSessionController {
             return
         }
         guard let apiKey = activeAPIKey else {
-            cancelActiveStream(markStopped: false)
-            phase = .unconfigured(.missingAPIKey)
+            phase = hasSendableSource ? .streaming(partialText: "") : .idle
+            _ = loadCredentialsAndSubmit(configuration)
             return
         }
-        let effectiveInput = effectiveParsedInput
+        startStream(configuration, key: apiKey, input: effectiveParsedInput, keepEditing: false)
+    }
+
+    private func startStream(_ configuration: TranslationSharedConfiguration, key: CPAClientAPIKey,
+                             input: ParsedTranslationInput, keepEditing: Bool) {
         guard let request = TranslationPromptBuilder.buildRequest(
-            sourceText: effectiveInput.sourceText,
+            sourceText: input.sourceText,
             source: sourceLanguage,
             target: targetLanguage,
             style: styleMode,
-            customInstruction: activeDirective,
+            customInstruction: input.customDirective,
             configuration: configuration,
-            apiKey: apiKey,
+            apiKey: key,
             selectedModel: activeModel
         ) else {
             cancelActiveStream(markStopped: false)
@@ -374,52 +416,76 @@ public final class TranslationSessionController {
         }
 
         cancelActiveStream(markStopped: false)
-        editSnapshot = nil
-        isEditingInput = false
+        if !keepEditing {
+            editSnapshot = nil
+            isEditingInput = false
+        }
         isThinkingOnly = false
-        requestGeneration &+= 1
-        let generation = requestGeneration
-        phase = .streaming(partialText: "")
+        if phase != .streaming(partialText: "") { phase = .streaming(partialText: "") }
 
         let engine = self.engine
-        streamTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            var latestText = ""
-            var sawNonEmptyReasoning = false
+        let buffer = TranslationStreamBuffer()
+        activeBuffer = buffer
+        lastFrame = ContinuousClock().now
+        streamTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
+                try Task.checkCancellation()
                 for try await event in engine.stream(request) {
                     try Task.checkCancellation()
-                    guard self.requestGeneration == generation else { return }
-                    if case .snapshot(let text, let reasoning) = event {
-                        latestText = text
-                        if let reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            sawNonEmptyReasoning = true
-                        }
-                        self.isThinkingOnly = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && sawNonEmptyReasoning
-                        self.phase = .streaming(partialText: text)
+                    if let delivery = buffer.append(event) {
+                        await self?.scheduleFrame(delivery, from: buffer)
                     }
                 }
                 try Task.checkCancellation()
-                guard self.requestGeneration == generation else { return }
-                let finalText = latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-                self.isThinkingOnly = false
-                if finalText.isEmpty {
-                    self.phase = .failed(failure: .invalidResponse, partialText: "")
-                } else {
-                    self.phase = .completed(finalText: finalText)
-                }
-                self.streamTask = nil
+                await self?.finishStream(buffer, failure: nil)
             } catch {
-                guard self.requestGeneration == generation else { return }
-                self.streamTask = nil
-                self.isThinkingOnly = false
-                if let failure = AnyLanguageModelChatEngine.failure(for: error) {
-                    self.phase = .failed(failure: failure, partialText: latestText)
-                } else {
-                    self.phase = .stopped(partialText: latestText)
-                }
+                await self?.finishStream(buffer, failure: TranslationFailure.mapped(error))
             }
+        }
+    }
+
+    private func scheduleFrame(_ delivery: TranslationStreamBuffer.Delivery, from buffer: TranslationStreamBuffer) {
+        guard buffer === activeBuffer else { return }
+        let deadline = lastFrame.advanced(by: .milliseconds(33))
+        if delivery == .immediate || ContinuousClock().now >= deadline {
+            frameTask?.cancel()
+            publishFrame(buffer)
+        } else if frameTask == nil {
+            frameTask = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                self?.publishFrame(buffer)
+            }
+        }
+    }
+
+    private func publishFrame(_ buffer: TranslationStreamBuffer) {
+        guard buffer === activeBuffer else { return }
+        frameTask = nil
+        lastFrame = ContinuousClock().now
+        let snapshot = buffer.snapshot()
+        if isThinkingOnly != snapshot.thinking { isThinkingOnly = snapshot.thinking }
+        phase = .streaming(partialText: snapshot.text)
+    }
+
+    private func finishStream(_ buffer: TranslationStreamBuffer, failure: TranslationFailure?) {
+        guard buffer === activeBuffer else { return }
+        let text = buffer.snapshot().text
+        frameTask?.cancel()
+        frameTask = nil
+        activeBuffer = nil
+        streamTask = nil
+        isThinkingOnly = false
+        if failure == .cancelled {
+            phase = .stopped(partialText: text)
+        } else if failure == .invalidResponse, !text.contains(where: { !$0.isWhitespace }) {
+            phase = .failed(failure: .invalidResponse, partialText: "")
+        } else if let failure {
+            phase = .failed(failure: failure, partialText: text)
+        } else {
+            let final = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            phase = final.isEmpty ? .failed(failure: .invalidResponse, partialText: "") : .completed(finalText: final)
         }
     }
 
@@ -450,11 +516,73 @@ public final class TranslationSessionController {
 
     private func cancelActiveStream(markStopped: Bool) {
         requestGeneration &+= 1
+        needsStartup = false
+        startupTask?.cancel()
+        startupTask = nil
         streamTask?.cancel()
         streamTask = nil
+        frameTask?.cancel()
+        frameTask = nil
         isThinkingOnly = false
         if markStopped, case .streaming(let partial) = phase {
-            phase = .stopped(partialText: partial)
+            phase = .stopped(partialText: activeBuffer?.snapshot().text ?? partial)
+        }
+        activeBuffer = nil
+    }
+}
+
+/// In particular, evaluating `sharedDefault` (not just loadSecret) must be off the main actor.
+private actor TranslationCredentialReader {
+    let secrets: (any ChatSecretStore)?
+
+    init(secrets: (any ChatSecretStore)?) { self.secrets = secrets }
+
+    func read(account: String) async throws -> CPAClientAPIKey? {
+        try Task.checkCancellation()
+        let store = secrets ?? KeychainSecretStore.sharedDefault
+        let raw = try await store.loadSecret(account: account)
+        return raw.flatMap(TranslationClientKeyDecoder.decode)
+    }
+}
+
+/// The consumer appends off-main; Stop can synchronously snapshot even an unpublished frame.
+/// All mutable fields are accessed under the same lock. Reasoning text is never retained.
+private final class TranslationStreamBuffer: @unchecked Sendable {
+    enum Delivery: Sendable { case immediate, nextFrame }
+    private let lock = NSLock()
+    private var text = ""
+    private var visible = false
+    private var thinking = false
+    private var pending = false
+
+    func append(_ event: TranslationStreamEvent) -> Delivery? {
+        lock.withLock {
+            switch event {
+            case .reasoning(let delta):
+                guard !visible, !thinking, delta.contains(where: { !$0.isWhitespace }) else { return nil }
+                thinking = true
+                pending = true
+                return .immediate
+            case .text(let delta):
+                guard !delta.isEmpty else { return nil }
+                text += delta
+                if !visible, delta.contains(where: { !$0.isWhitespace }) {
+                    visible = true
+                    thinking = false
+                    pending = true
+                    return .immediate
+                }
+                guard !pending else { return nil }
+                pending = true
+                return .nextFrame
+            }
+        }
+    }
+
+    func snapshot() -> (text: String, thinking: Bool) {
+        lock.withLock {
+            pending = false
+            return (text, thinking)
         }
     }
 }
