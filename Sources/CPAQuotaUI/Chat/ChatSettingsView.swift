@@ -1511,11 +1511,11 @@ private struct InAppTranslationSandboxSheet: View {
     private func failureMessage(_ failure: TranslationFailure) -> String {
         switch failure {
         case .unauthorized:
-            "API Key 无效或未授权，请检查对话设置。"
+            return "API Key 无效或未授权，请检查对话设置。"
         case .forbidden:
-            "当前 API Key 无权访问该模型。"
+            return "当前 API Key 无权访问该模型。"
         case .modelUnavailable:
-            "所选翻译模型不可用，请更换翻译模型。"
+            return "所选翻译模型不可用，请更换翻译模型。"
         case .rateLimited(let retryAfter):
             if let retryAfter, retryAfter > Date() {
                 let seconds = max(1, Int(retryAfter.timeIntervalSinceNow.rounded(.up)))
@@ -1523,19 +1523,19 @@ private struct InAppTranslationSandboxSheet: View {
             }
             return "上游触发限流，请稍后重试。"
         case .upstream(let statusCode):
-            "翻译服务暂时异常（HTTP \(statusCode)），请稍后重试。"
+            return "翻译服务暂时异常（HTTP \(statusCode)），请稍后重试。"
         case .redirectRefused:
-            "翻译服务地址被重定向，已拒绝连接。请检查服务配置。"
+            return "翻译服务地址被重定向，已拒绝连接。请检查服务配置。"
         case .timeout:
-            "请求超时，请重试。"
+            return "请求超时，请重试。"
         case .network:
-            "网络连接失败，请检查网络后重试。"
+            return "网络连接失败，请检查网络后重试。"
         case .streamInterrupted:
-            "传输中断，已保留已生成的内容。请重试。"
+            return "传输中断，已保留已生成的内容。请重试。"
         case .invalidResponse:
-            "模型未返回有效译文，请重试或切换其他翻译模型。"
+            return "模型未返回有效译文，请重试或切换其他翻译模型。"
         case .cancelled:
-            "翻译已取消。"
+            return "翻译已取消。"
         }
     }
 }
