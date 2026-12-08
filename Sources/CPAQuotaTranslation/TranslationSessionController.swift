@@ -327,7 +327,9 @@ public final class TranslationSessionController {
     /// directive clear explicitly protected the unchanged source as literal text.
     public func submitManualDraft() {
         let keepLiteral = literalSourceAfterDirectiveClear == sourceText
-        literalSourceAfterDirectiveClear = nil
+        if !keepLiteral {
+            literalSourceAfterDirectiveClear = nil
+        }
         usesManualDirectiveParsing = !keepLiteral
         editSnapshot = nil
         isEditingInput = false

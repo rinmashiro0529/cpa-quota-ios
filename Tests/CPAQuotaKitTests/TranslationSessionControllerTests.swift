@@ -1525,6 +1525,7 @@ struct TranslationSessionControllerTests {
 
         // Submitting the protected literal must not re-parse `// counter`.
         controller.submitManualDraft()
+        #expect(controller.previewedEditedDirective == nil)
         #expect(await fixture.engine.waitForRequestCount(1))
         let firstCompleted = await waitUntil {
             if case .completed = controller.phase { return true }
