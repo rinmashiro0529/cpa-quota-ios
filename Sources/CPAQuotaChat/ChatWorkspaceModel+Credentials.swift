@@ -109,8 +109,8 @@ extension ChatWorkspaceModel {
     private func activate(key: CPAClientAPIKey, isManual: Bool) async {
         activeKey = key
         credentialState = .ready(hint: key.hint, isManual: isManual)
-        await refreshModels()
         onTranslationSyncNeeded?()
+        await refreshModels()
     }
 
     public func discoverKeys() async {
@@ -255,6 +255,7 @@ extension ChatWorkspaceModel {
         let request = UUID()
         catalogRequest = request
         modelListState = .loading
+        onTranslationSyncNeeded?()
         do {
             let refreshed = try await modelCatalog(server, activeKey).models()
             guard isCurrent(revision), catalogRequest == request else { return }
@@ -266,9 +267,11 @@ extension ChatWorkspaceModel {
         } catch let error as CPAError {
             guard isCurrent(revision), catalogRequest == request else { return }
             modelListState = .failed(Self.chatFailure(for: error))
+            onTranslationSyncNeeded?()
         } catch {
             guard isCurrent(revision), catalogRequest == request else { return }
             modelListState = .failed(AnyLanguageModelChatEngine.failure(for: error) ?? .network)
+            onTranslationSyncNeeded?()
         }
     }
 
@@ -323,11 +326,21 @@ extension ChatWorkspaceModel {
         return models.first?.id
     }
 
+    public var configuredTranslationModelID: String? {
+        settings.configuredTranslationModelID(for: server?.identifier)
+    }
+
+    public func setTranslationModelID(_ modelID: String?) {
+        var updatedSettings = settings
+        updatedSettings.setTranslationModelID(modelID, for: server?.identifier)
+        settings = updatedSettings
+    }
+
     /// Model resolved for the system translation extension: uses the dedicated
-    /// `translationModelID` when available, otherwise falls back to the chat default.
+    /// translation model when available, otherwise falls back to the chat default.
     public var resolvedTranslationModel: CPAModel? {
         guard modelListState == .loaded else { return nil }
-        if let custom = settings.translationModelID,
+        if let custom = configuredTranslationModelID,
            let matched = models.first(where: { $0.id == custom }) {
             return matched
         }
@@ -336,6 +349,12 @@ extension ChatWorkspaceModel {
             return matched
         }
         return models.first
+    }
+
+    public var isCustomTranslationModelUnavailable: Bool {
+        guard modelListState == .loaded,
+              let custom = configuredTranslationModelID else { return false }
+        return !models.contains(where: { $0.id == custom })
     }
 
     /// Conversations opened before the model list arrived get the default model.

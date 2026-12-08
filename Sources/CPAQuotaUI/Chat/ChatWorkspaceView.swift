@@ -219,7 +219,7 @@ public struct ChatWorkspaceView: View {
         }
         .sheet(isPresented: $isPresentingSettings) {
             NavigationStack {
-                ChatSettingsView(chat: chat)
+                ChatSettingsView(chat: chat, session: session)
             }
             .brandPaletteEnvironment()
             .tint(palette.actionTint)
