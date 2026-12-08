@@ -23,7 +23,9 @@ struct ChatSettingsView: View {
     @State private var isConfirmingDeleteAll = false
     @State private var isDeletingAll = false
     @State private var deleteAllFailed = false
-    @State private var savedTranslationPreferences: TranslationUserPreferences? = SharedTranslationPreferencesStore().read()
+    @State private var savedTranslationPreferences: TranslationUserPreferences? = nil
+    @State private var preferenceResetFailed = false
+    @State private var hasSharedKeychainGroup: Bool? = nil
     @State private var isPresentingTranslationSandbox = false
 
     var body: some View {
@@ -179,9 +181,17 @@ struct ChatSettingsView: View {
             manualKeyDraft = ""
             manualKeyRejected = false
         }
-        .onAppear {
+        .task {
             refreshSavedTranslationPreferences()
         }
+        #if os(iOS)
+        .task {
+            guard hasSharedKeychainGroup == nil else { return }
+            hasSharedKeychainGroup = await Task.detached(priority: .utility) {
+                CPAQuotaSharedStorage.hasResolvedSharedKeychainGroup()
+            }.value
+        }
+        #endif
         .onChange(of: isPresentingTranslationSandbox) { _, presented in
             if !presented {
                 refreshSavedTranslationPreferences()
@@ -241,6 +251,11 @@ struct ChatSettingsView: View {
                         Text(savedTranslationPreferenceSummary)
                             .font(.caption)
                             .foregroundStyle(palette.textSecondary)
+                        if preferenceResetFailed {
+                            Text("恢复默认失败，请稍后重试。")
+                                .font(.caption)
+                                .foregroundStyle(palette.statusError)
+                        }
                     }
                     Spacer(minLength: 8)
                     Button("恢复默认") {
@@ -267,7 +282,7 @@ struct ChatSettingsView: View {
                                     trimmed.isEmpty || trimmed == TranslationPromptBuilder.defaultBaseInstruction ? nil : trimmed
                             }
                         ),
-                        footer: "当系统翻译小窗使用「自动检测 → 中⇄英智能 · 标准」且未附带额外要求时，将使用此基础规则；若切换了具体语言、风格模式，或在手动编辑/试翻末尾使用 //要求（如 //翻译成日文），将优先遵循当前要求。"
+                        footer: "当系统翻译小窗使用「自动检测 → 中⇄英智能 · 标准」且未附带额外要求时，将使用此基础规则；若切换了具体语言、风格模式，或在手动编辑/试翻时于最后一行末尾新增 //要求（如 //翻译成日文），将优先遵循当前要求；原文中已有的 // 注释不会被当作要求。"
                     )
                 } label: {
                     LabeledContent(
@@ -295,7 +310,7 @@ struct ChatSettingsView: View {
         } header: {
             Text("系统翻译（iOS 18.4+）")
         } footer: {
-            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥，且系统翻译自动关闭推理模式以提速）。前往系统「设置 › App › 默认 App › 翻译」选择 CPA Quota 后，在任意 App 选中文本点「翻译」即可呼出，小窗内支持 22 种语言、风格切换、末尾 //要求 与朗读。")
+            Text("复用当前已记住的 CPA 端点与客户端 API Key（不共享管理密钥，且系统翻译自动关闭推理模式以提速）。前往系统「设置 › App › 默认 App › 翻译」选择 CPA Quota 后，在任意 App 选中文本点「翻译」即可呼出，小窗内支持 22 种语言、风格切换、编辑原文时在最后一行末尾新增 //要求 与朗读。")
         }
         .listRowBackground(palette.contentSurface)
     }
@@ -361,18 +376,36 @@ struct ChatSettingsView: View {
                             .foregroundStyle(palette.statusWarn)
                             .padding(.leading, 22)
                     }
+                    if readiness.isSyncFailed,
+                       let syncedModel = readiness.syncedModelID,
+                       let selectedModel = chat.resolvedTranslationModel?.id,
+                       syncedModel != selectedModel {
+                        Text("扩展磁盘仍使用 \(syncedModel)，所选模型 \(selectedModel) 尚未生效。")
+                            .font(.caption)
+                            .foregroundStyle(palette.statusError)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 22)
+                    }
                 }
 
                 HStack(spacing: 8) {
-                    Image(systemName: readiness.isSyncedForCurrentServer ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    Image(systemName: readiness.isSyncFailed
+                        ? "xmark.circle.fill"
+                        : (readiness.isSyncedForCurrentServer ? "checkmark.circle.fill" : "exclamationmark.circle.fill"))
                         .font(.footnote)
-                        .foregroundStyle(readiness.isSyncedForCurrentServer ? palette.statusOK : palette.statusWarn)
+                        .foregroundStyle(readiness.isSyncFailed
+                            ? palette.statusError
+                            : (readiness.isSyncedForCurrentServer ? palette.statusOK : palette.statusWarn))
                         .accessibilityHidden(true)
                     Text("配置已同步至系统扩展")
                         .font(.footnote)
                         .foregroundStyle(palette.textSecondary)
                     Spacer(minLength: 8)
-                    if readiness.isSyncedForCurrentServer {
+                    if readiness.isSyncFailed {
+                        Text("同步失败")
+                            .font(.caption)
+                            .foregroundStyle(palette.statusError)
+                    } else if readiness.isSyncedForCurrentServer {
                         if let syncedAt = readiness.syncedAt {
                             HStack(spacing: 4) {
                                 Text("已同步")
@@ -393,11 +426,25 @@ struct ChatSettingsView: View {
                             .foregroundStyle(palette.statusWarn)
                     }
                 }
+
+                if readiness.isSyncFailed {
+                    Button {
+                        session?.synchronizeTranslationConfiguration()
+                    } label: {
+                        Label("重试同步", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(palette.actionTint)
+                    .padding(.leading, 22)
+                }
             }
             .padding(.top, 2)
 
             #if os(iOS)
-            if !CPAQuotaSharedStorage.hasResolvedSharedKeychainGroup() {
+            if hasSharedKeychainGroup == false {
                 Label(
                     "当前为未签名或模拟器构建，系统无法在主应用与翻译扩展间共享钥匙串凭据。",
                     systemImage: "info.circle"
@@ -437,12 +484,15 @@ struct ChatSettingsView: View {
 
     private var savedTranslationPreferenceSummary: String {
         let prefs = savedTranslationPreferences ?? .default
-        return "\(prefs.source.displayName) → \(prefs.target.displayName) · \(prefs.style.shortName)"
+        let summary = "\(prefs.source.displayName) → \(prefs.target.displayName) · \(prefs.style.shortName)"
+        guard let modelID = prefs.selectedModelID else { return summary }
+        return summary + " · 模型：\(modelID)"
     }
 
     private var hasCustomTranslationPreferences: Bool {
         guard let prefs = savedTranslationPreferences else { return false }
         return prefs.source != .auto || prefs.target != .smartZhEn || prefs.style != .standard
+            || prefs.selectedModelID != nil
     }
 
     private func refreshSavedTranslationPreferences() {
@@ -450,8 +500,13 @@ struct ChatSettingsView: View {
     }
 
     private func resetSavedTranslationPreferences() {
-        try? SharedTranslationPreferencesStore().clear()
-        savedTranslationPreferences = nil
+        do {
+            try SharedTranslationPreferencesStore().clear()
+            savedTranslationPreferences = nil
+            preferenceResetFailed = false
+        } catch {
+            preferenceResetFailed = true
+        }
     }
 
     // MARK: Credential
@@ -818,12 +873,14 @@ private struct InAppTranslationSandboxSheet: View {
         self.readiness = readiness
         // Frame-0 hydration: the sample text, saved preferences and model are
         // resolved before the first render, so the sheet never flashes empty.
-        _controller = State(initialValue: TranslationSessionController(
+        let controller = TranslationSessionController(
             configStore: configStore,
             preferencesStore: SharedTranslationPreferencesStore(),
-            initialText: Self.sampleText,
+            initialText: "",
             allowsInlineDirectives: true
-        ))
+        )
+        controller.sourceText = Self.sampleText
+        _controller = State(initialValue: controller)
     }
 
     var body: some View {
@@ -855,10 +912,6 @@ private struct InAppTranslationSandboxSheet: View {
                     dismiss()
                 }
             }
-        }
-        .task {
-            userScrolledUp = false
-            await controller.startHydratedTranslation()
         }
         .onChange(of: controller.phase) { oldPhase, newPhase in
             if case .streaming = newPhase {
@@ -1116,7 +1169,7 @@ private struct InAppTranslationSandboxSheet: View {
 
             sourceInputField
 
-            if let previewDirective = controller.parsedEditedDraft.customDirective {
+            if let previewDirective = controller.previewedEditedDirective {
                 HStack(spacing: 5) {
                     Image(systemName: "sparkle")
                         .font(.caption2.weight(.medium))
@@ -1266,8 +1319,11 @@ private struct InAppTranslationSandboxSheet: View {
                         .padding(.bottom, 8)
                     }
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 6).onChanged { _ in
-                            if controller.isStreaming {
+                        DragGesture(minimumDistance: 6).onChanged { value in
+                            let translation = value.translation
+                            if controller.isStreaming,
+                               translation.height > 8,
+                               abs(translation.height) > abs(translation.width) {
                                 userScrolledUp = true
                             }
                         }
@@ -1279,14 +1335,6 @@ private struct InAppTranslationSandboxSheet: View {
                             return
                         }
                         scrollToResultBottom(proxy)
-                    }
-                    .onChange(of: controller.phase) { oldPhase, newPhase in
-                        if case .streaming = oldPhase,
-                           case .completed(let finalText) = newPhase,
-                           !userScrolledUp,
-                           finalText.count > Self.autoScrollThreshold {
-                            scrollToResultTop(proxy)
-                        }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1474,16 +1522,6 @@ private struct InAppTranslationSandboxSheet: View {
         }
     }
 
-    private func scrollToResultTop(_ proxy: ScrollViewProxy) {
-        if reduceMotion {
-            proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
-        } else {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
-            }
-        }
-    }
-
     private func copyResult() {
         let text = controller.currentResultText
         guard !text.isEmpty else { return }
@@ -1532,6 +1570,8 @@ private struct InAppTranslationSandboxSheet: View {
             return "网络连接失败，请检查网络后重试。"
         case .streamInterrupted:
             return "传输中断，已保留已生成的内容。请重试。"
+        case .truncated:
+            return "译文因长度或内容策略提前截断，已保留部分译文，请重试或分段试翻。"
         case .invalidResponse:
             return "模型未返回有效译文，请重试或切换其他翻译模型。"
         case .cancelled:

@@ -13,6 +13,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
     public static let currentVersion = 1
     public static let maximumEncodedBytes = 65_536
     public static let maximumAvailableModels = 200
+    public static let maximumOwnedByBytes = 128
 
     public let version: Int
     public let server: CPAServer
@@ -41,7 +42,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
         self.version = Self.currentVersion
         self.server = server
         self.modelID = trimmedModel
-        self.modelOwnedBy = modelOwnedBy
+        self.modelOwnedBy = Self.sanitizedOwnedBy(modelOwnedBy)
         self.availableModels = Self.sanitizedAvailableModels(availableModels, activeModelID: trimmedModel)
         let trimmedInstruction = defaultInstruction.trimmingCharacters(in: .whitespacesAndNewlines)
         self.defaultInstruction = trimmedInstruction.isEmpty
@@ -77,7 +78,7 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
             guard !trimmedID.isEmpty,
                   trimmedID.utf8.count <= 256,
                   seen.insert(trimmedID).inserted else { continue }
-            sanitized.append(CPAModel(id: trimmedID, ownedBy: model.ownedBy))
+            sanitized.append(CPAModel(id: trimmedID, ownedBy: Self.sanitizedOwnedBy(model.ownedBy)))
         }
 
         guard sanitized.count > Self.maximumAvailableModels else { return sanitized }
@@ -87,6 +88,26 @@ public struct TranslationSharedConfiguration: Codable, Equatable, Sendable {
             capped[Self.maximumAvailableModels - 1] = sanitized[activeIndex]
         }
         return capped
+    }
+
+    /// Trims `ownedBy`, maps empty values to `nil`, and truncates on a character
+    /// boundary to at most `maximumOwnedByBytes` UTF-8 bytes so an oversized
+    /// catalog value can never push the active-model-only fallback past the
+    /// encoded size ceiling.
+    private static func sanitizedOwnedBy(_ ownedBy: String?) -> String? {
+        guard let trimmed = ownedBy?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        guard trimmed.utf8.count > Self.maximumOwnedByBytes else { return trimmed }
+        var truncated = ""
+        var byteCount = 0
+        for character in trimmed {
+            let characterBytes = character.utf8.count
+            guard byteCount + characterBytes <= Self.maximumOwnedByBytes else { break }
+            truncated.append(character)
+            byteCount += characterBytes
+        }
+        let result = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? nil : result
     }
 
     public var inferenceBaseURL: URL {

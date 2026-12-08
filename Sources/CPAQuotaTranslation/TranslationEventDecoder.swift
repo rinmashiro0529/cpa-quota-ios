@@ -9,6 +9,7 @@ struct TranslationEventDecoder {
     private var skipLF = false
     private var firstLine = true
     private var sawEvent = false
+    private var truncated = false
     private var thinking = InlineThinkingFilter()
     private(set) var done = false
     private static let limit = 1_048_576
@@ -29,7 +30,7 @@ struct TranslationEventDecoder {
                 try finishLine()
                 if done { return }
             } else {
-                guard line.count < Self.limit else { throw TranslationFailure.invalidResponse }
+                guard line.count < Self.limit else { throw TranslationFailure.truncated }
                 line.append(byte)
             }
         }
@@ -38,6 +39,7 @@ struct TranslationEventDecoder {
     mutating func finish() throws {
         if !line.isEmpty { try finishLine() }
         if !payload.isEmpty { try dispatch() }
+        if truncated { try complete() }
         guard done else { throw sawEvent ? TranslationFailure.streamInterrupted : .invalidResponse }
     }
 
@@ -54,8 +56,9 @@ struct TranslationEventDecoder {
         guard line.starts(with: "data:".utf8) else { return }
         var value = line.dropFirst(5)
         if value.first == 32 { value = value.dropFirst() }
+        let addedBytes = value.count + (payload.isEmpty ? 0 : 1)
+        guard addedBytes <= Self.limit - payload.count else { throw TranslationFailure.truncated }
         if !payload.isEmpty { payload.append(10) }
-        guard value.count <= Self.limit - payload.count else { throw TranslationFailure.invalidResponse }
         payload.append(contentsOf: value)
     }
 
@@ -87,6 +90,12 @@ struct TranslationEventDecoder {
         if anthropic {
             switch object["type"] as? String {
             case "message_stop": try complete()
+            case "message_delta":
+                let reason = (object["delta"] as? [String: Any])?["stop_reason"] as? String
+                switch reason {
+                case "max_tokens", "refusal", "tool_use", "model_context_window_exceeded": truncated = true
+                default: break
+                }
             case "content_block_start":
                 if let block = object["content_block"] as? [String: Any] {
                     accept(text: block["text"] as? String, reasoning: block["thinking"] as? String)
@@ -100,20 +109,26 @@ struct TranslationEventDecoder {
                 }
             default: break
             }
-        } else if let choices = object["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any] {
-            accept(text: delta["content"] as? String,
-                   reasoning: delta["reasoning_content"] as? String ?? delta["reasoning"] as? String)
+        } else if let choice = (object["choices"] as? [[String: Any]])?.first {
+            switch choice["finish_reason"] as? String {
+            case "length", "content_filter", "tool_calls", "function_call": truncated = true
+            default: break
+            }
+            if let delta = choice["delta"] as? [String: Any] {
+                accept(text: delta["content"] as? String,
+                       reasoning: delta["reasoning_content"] as? String ?? delta["reasoning"] as? String)
+            }
         }
     }
 
     private mutating func accept(text: String?, reasoning: String?) {
         if let reasoning, !reasoning.isEmpty { emit(.reasoning(reasoning)) }
-        if let text, !text.isEmpty { thinking.consume(text, emit: emit) }
+        if let text, !text.isEmpty { thinking.consume(text, filterInline: !anthropic, emit: emit) }
     }
 
     private mutating func complete() throws {
         thinking.finish(emit: emit)
+        guard !truncated else { throw TranslationFailure.truncated }
         guard thinking.hasVisibleText else { throw TranslationFailure.invalidResponse }
         done = true
     }
@@ -125,17 +140,38 @@ private struct InlineThinkingFilter {
     private var pending = ""
     private(set) var hasVisibleText = false
 
-    mutating func consume(_ delta: String, emit: (TranslationStreamEvent) -> Void) {
+    mutating func consume(_ delta: String, filterInline: Bool, emit: (TranslationStreamEvent) -> Void) {
+        guard filterInline, !hasVisibleText else {
+            output(delta[...], emit: emit)
+            return
+        }
         var remaining = (pending + delta)[...]
         pending = ""
         while !remaining.isEmpty {
-            let tag = inside ? "</think>" : "<think>"
+            if !inside {
+                let whitespace = remaining.prefix(while: \.isWhitespace)
+                output(whitespace, emit: emit)
+                remaining = remaining[whitespace.endIndex...]
+                let open = "<think>"
+                if remaining.hasPrefix(open) {
+                    inside = true
+                    remaining = remaining.dropFirst(open.count)
+                    continue
+                }
+                if open.hasPrefix(remaining) {
+                    pending = String(remaining)
+                } else {
+                    output(remaining, emit: emit)
+                }
+                return
+            }
+            let tag = "</think>"
             if let range = remaining.range(of: tag, options: .literal) {
                 output(remaining[..<range.lowerBound], emit: emit)
-                inside.toggle()
+                inside = false
                 remaining = remaining[range.upperBound...]
             } else {
-                // Don't display "<thi" at the end of one delta before seeing the next.
+                // Hold a split closing tag without buffering the reasoning block.
                 var suffix = tag.dropLast()
                 while !suffix.isEmpty && !remaining.hasSuffix(suffix) { suffix = suffix.dropLast() }
                 pending = String(suffix)

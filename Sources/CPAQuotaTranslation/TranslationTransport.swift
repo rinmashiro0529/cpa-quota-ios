@@ -34,8 +34,8 @@ struct URLSessionTranslationTransport: TranslationTransport {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 60
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 180
         return config
     }
 

@@ -46,10 +46,20 @@ public final class TranslationSessionController {
         effectiveParsedInput
     }
 
-    /// Raw parse of the editable draft, exposed so manual input UI can preview
-    /// or validate an inline `//` directive before submitting it.
+    /// Standalone manual drafts parse inline directives. An edit of a system
+    /// selection only does so when the user changes the trailing directive.
     public var parsedEditedDraft: ParsedTranslationInput {
-        TranslationInputParser.parse(sourceText)
+        let parsed = TranslationInputParser.parse(sourceText)
+        if isEditingInput, !shouldParseEditedDirective(parsed) {
+            return ParsedTranslationInput(sourceText: sourceText, customDirective: nil)
+        }
+        return parsed
+    }
+
+    /// Inline instruction preview; a separate explicit instruction takes precedence.
+    public var previewedEditedDirective: String? {
+        guard customInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return parsedEditedDraft.customDirective
     }
 
     public var activeDirective: String? {
@@ -63,8 +73,7 @@ public final class TranslationSessionController {
         return !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Sendability for a manually edited draft. Unlike system-selected text,
-    /// a draft containing only `// directive` has no source text to translate.
+    /// Mirrors the source that applying these edits (or submitting a manual draft) will send.
     public var hasSendableEditedDraft: Bool {
         parsedEditedDraft.hasSendableSource
     }
@@ -126,6 +135,16 @@ public final class TranslationSessionController {
         Self.input(sourceText, customInstruction, usesManualDirectiveParsing)
     }
 
+    private func shouldParseEditedDirective(_ parsed: ParsedTranslationInput) -> Bool {
+        if usesManualDirectiveParsing { return true }
+        guard let editSnapshot, let directive = parsed.customDirective else { return false }
+        let original = editSnapshot.sourceText
+        guard directive != TranslationInputParser.parse(original).customDirective else { return false }
+        // Deleting subsequent lines merely exposes their preceding comment.
+        if original.hasPrefix(sourceText), original.dropFirst(sourceText.count).first?.isNewline == true { return false }
+        return true
+    }
+
     private static func input(_ sourceText: String, _ instruction: String, _ manual: Bool) -> ParsedTranslationInput {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitDirective = trimmed.isEmpty ? nil : trimmed
@@ -145,9 +164,7 @@ public final class TranslationSessionController {
     private let engine: any TranslationEngine
     @ObservationIgnored private var activeAPIKey: CPAClientAPIKey?
     @ObservationIgnored private var needsStartup = false
-    @ObservationIgnored private var startupTask: Task<Void, Never>?
-    @ObservationIgnored private var streamTask: Task<Void, Never>?
-    @ObservationIgnored private var frameTask: Task<Void, Never>?
+    nonisolated private let tasks = TaskBag()
     @ObservationIgnored private var activeBuffer: TranslationStreamBuffer?
     @ObservationIgnored private var lastFrame = ContinuousClock().now
     @ObservationIgnored private var requestGeneration: UInt64 = 0
@@ -175,9 +192,7 @@ public final class TranslationSessionController {
     }
 
     deinit {
-        startupTask?.cancel()
-        streamTask?.cancel()
-        frameTask?.cancel()
+        tasks.cancelAll()
     }
 
     /// Explicit reload (e.g. another system selection, or the app's manual sandbox).
@@ -232,7 +247,7 @@ public final class TranslationSessionController {
     }
 
     private func loadCredentialsAndSubmit(_ config: TranslationSharedConfiguration) -> Task<Void, Never> {
-        if let startupTask { return startupTask }
+        if let startupTask = tasks[.startup] { return startupTask }
         needsStartup = false
         let generation = requestGeneration
         let reader = credentials
@@ -241,24 +256,25 @@ public final class TranslationSessionController {
             do { result = .success(try await reader.read(account: config.apiKeyAccount)) }
             catch { result = .failure(error) }
             guard let self, generation == self.requestGeneration else { return }
-            startupTask = nil
+            tasks[.startup] = nil
             guard !Task.isCancelled else {
                 cancelActiveStream(markStopped: true)
                 return
             }
             switch result {
             case .success(let key?):
+                guard let configuration, configuration.server.identifier == config.server.identifier else { return }
                 activeAPIKey = key
                 // Opening the editor during credential lookup must not submit an unaccepted draft.
                 let input = editSnapshot.map {
                     Self.input($0.sourceText, $0.customInstruction, $0.usesManualDirectiveParsing)
                 } ?? effectiveParsedInput
-                startStream(config, key: key, input: input, keepEditing: isEditingInput)
-            case .success(nil): phase = .unconfigured(.missingAPIKey)
-            case .failure: phase = .unconfigured(.storageFailure)
+                startStream(configuration, key: key, input: input, keepEditing: isEditingInput)
+            case .success(nil): becomeUnconfigured(.missingAPIKey)
+            case .failure: becomeUnconfigured(.storageFailure)
             }
         }
-        startupTask = task
+        tasks[.startup] = task
         return task
     }
 
@@ -285,18 +301,9 @@ public final class TranslationSessionController {
         isEditingInput = false
     }
 
-    /// Applies an explicit edit-session submission. Inline `//` parsing turns
-    /// on only when the user actually changed the source or instruction, while
-    /// re-applying an untouched system selection preserves verbatim mode.
+    /// Editing the source before an existing code comment must not promote the comment to an instruction.
     public func applyEditsAndTranslate() {
-        let didEditInput: Bool
-        if let snapshot = editSnapshot {
-            didEditInput = sourceText != snapshot.sourceText
-                || customInstruction != snapshot.customInstruction
-        } else {
-            didEditInput = true
-        }
-        usesManualDirectiveParsing = usesManualDirectiveParsing || didEditInput
+        usesManualDirectiveParsing = shouldParseEditedDirective(TranslationInputParser.parse(sourceText))
         editSnapshot = nil
         isEditingInput = false
         submitCurrentTranslation()
@@ -316,7 +323,12 @@ public final class TranslationSessionController {
     public func clearActiveDirectiveAndRetranslate() {
         customInstruction = ""
         if usesManualDirectiveParsing {
-            sourceText = TranslationInputParser.parse(sourceText).sourceText
+            let remaining = TranslationInputParser.parse(sourceText).sourceText
+            sourceText = remaining
+            // Removing a directive can expose a code comment. Do not parse that source a second time.
+            if TranslationInputParser.parse(remaining).sourceText != remaining {
+                usesManualDirectiveParsing = false
+            }
         }
         if hasSendableSource {
             submitCurrentTranslation()
@@ -384,17 +396,36 @@ public final class TranslationSessionController {
     /// for the effective source text, language selection, style, and optional
     /// custom instruction. Only explicit manual input flows parse inline `//`.
     public func submitCurrentTranslation() {
-        guard let configuration else {
+        guard let latest = configStore.read() else {
             cancelActiveStream(markStopped: false)
-            phase = .unconfigured(.missingConfiguration)
+            configuration = nil
+            selectedModelID = nil
+            becomeUnconfigured(.missingConfiguration)
             return
+        }
+        if latest != configuration {
+            if latest.server.identifier != configuration?.server.identifier {
+                cancelActiveStream(markStopped: false)
+                activeAPIKey = nil
+                selectedModelID = nil
+            } else if let selectedModelID, latest.modelID != configuration?.modelID
+                        || !latest.selectableModels.contains(where: { $0.id == selectedModelID }) {
+                self.selectedModelID = nil
+            }
+            configuration = latest
         }
         guard let apiKey = activeAPIKey else {
             phase = hasSendableSource ? .streaming(partialText: "") : .idle
-            _ = loadCredentialsAndSubmit(configuration)
+            _ = loadCredentialsAndSubmit(latest)
             return
         }
-        startStream(configuration, key: apiKey, input: effectiveParsedInput, keepEditing: false)
+        startStream(latest, key: apiKey, input: effectiveParsedInput, keepEditing: false)
+    }
+
+    private func becomeUnconfigured(_ reason: UnconfiguredReason) {
+        activeAPIKey = nil
+        endEditing() // The editor is hidden in this phase; keep the current draft, not a stale cancel snapshot.
+        phase = .unconfigured(reason)
     }
 
     private func startStream(_ configuration: TranslationSharedConfiguration, key: CPAClientAPIKey,
@@ -427,12 +458,16 @@ public final class TranslationSessionController {
         let buffer = TranslationStreamBuffer()
         activeBuffer = buffer
         lastFrame = ContinuousClock().now
-        streamTask = Task.detached(priority: .userInitiated) { [weak self] in
+        tasks[.stream] = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try Task.checkCancellation()
                 for try await event in engine.stream(request) {
                     try Task.checkCancellation()
                     if let delivery = buffer.append(event) {
+                        if delivery == .overflow {
+                            await self?.finishStream(buffer, failure: .truncated)
+                            return
+                        }
                         await self?.scheduleFrame(delivery, from: buffer)
                     }
                 }
@@ -448,10 +483,10 @@ public final class TranslationSessionController {
         guard buffer === activeBuffer else { return }
         let deadline = lastFrame.advanced(by: .milliseconds(33))
         if delivery == .immediate || ContinuousClock().now >= deadline {
-            frameTask?.cancel()
+            tasks[.frame]?.cancel()
             publishFrame(buffer)
-        } else if frameTask == nil {
-            frameTask = Task { [weak self] in
+        } else if tasks[.frame] == nil {
+            tasks[.frame] = Task { [weak self] in
                 do { try await Task.sleep(until: deadline, clock: .continuous) }
                 catch { return }
                 guard !Task.isCancelled else { return }
@@ -462,7 +497,7 @@ public final class TranslationSessionController {
 
     private func publishFrame(_ buffer: TranslationStreamBuffer) {
         guard buffer === activeBuffer else { return }
-        frameTask = nil
+        tasks[.frame] = nil
         lastFrame = ContinuousClock().now
         let snapshot = buffer.snapshot()
         if isThinkingOnly != snapshot.thinking { isThinkingOnly = snapshot.thinking }
@@ -472,10 +507,11 @@ public final class TranslationSessionController {
     private func finishStream(_ buffer: TranslationStreamBuffer, failure: TranslationFailure?) {
         guard buffer === activeBuffer else { return }
         let text = buffer.snapshot().text
-        frameTask?.cancel()
-        frameTask = nil
+        tasks[.frame]?.cancel()
+        tasks[.frame] = nil
         activeBuffer = nil
-        streamTask = nil
+        if failure == .truncated { tasks[.stream]?.cancel() }
+        tasks[.stream] = nil
         isThinkingOnly = false
         if failure == .cancelled {
             phase = .stopped(partialText: text)
@@ -517,17 +553,33 @@ public final class TranslationSessionController {
     private func cancelActiveStream(markStopped: Bool) {
         requestGeneration &+= 1
         needsStartup = false
-        startupTask?.cancel()
-        startupTask = nil
-        streamTask?.cancel()
-        streamTask = nil
-        frameTask?.cancel()
-        frameTask = nil
+        tasks.cancelAll()
         isThinkingOnly = false
         if markStopped, case .streaming(let partial) = phase {
             phase = .stopped(partialText: activeBuffer?.snapshot().text ?? partial)
         }
         activeBuffer = nil
+    }
+}
+
+/// Deinitialization can cancel work off the main actor. Don't invoke cancellation handlers under the lock.
+private final class TaskBag: @unchecked Sendable {
+    enum Slot: Hashable { case startup, stream, frame }
+    private let lock = NSLock()
+    private var storage: [Slot: Task<Void, Never>] = [:]
+
+    subscript(slot: Slot) -> Task<Void, Never>? {
+        get { lock.withLock { storage[slot] } }
+        set { lock.withLock { storage[slot] = newValue } }
+    }
+
+    nonisolated func cancelAll() {
+        let tasks = lock.withLock {
+            let tasks = storage
+            storage.removeAll()
+            return tasks
+        }
+        for task in tasks.values { task.cancel() }
     }
 }
 
@@ -548,8 +600,9 @@ private actor TranslationCredentialReader {
 /// The consumer appends off-main; Stop can synchronously snapshot even an unpublished frame.
 /// All mutable fields are accessed under the same lock. Reasoning text is never retained.
 private final class TranslationStreamBuffer: @unchecked Sendable {
-    enum Delivery: Sendable { case immediate, nextFrame }
+    enum Delivery: Sendable { case immediate, nextFrame, overflow }
     private let lock = NSLock()
+    private var remainingBytes = 524_288
     private var text = ""
     private var visible = false
     private var thinking = false
@@ -565,6 +618,18 @@ private final class TranslationStreamBuffer: @unchecked Sendable {
                 return .immediate
             case .text(let delta):
                 guard !delta.isEmpty else { return nil }
+                let count = delta.utf8.count
+                guard count <= remainingBytes else {
+                    // Keep as much of the last delta as fits, without splitting a UTF-8 scalar.
+                    let bytes = delta.utf8
+                    var end = bytes.index(bytes.startIndex, offsetBy: remainingBytes)
+                    while end.samePosition(in: delta.unicodeScalars) == nil {
+                        bytes.formIndex(before: &end)
+                    }
+                    text.unicodeScalars.append(contentsOf: delta.unicodeScalars[..<end])
+                    return .overflow
+                }
+                remainingBytes -= count
                 text += delta
                 if !visible, delta.contains(where: { !$0.isWhitespace }) {
                     visible = true

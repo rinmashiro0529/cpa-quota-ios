@@ -44,6 +44,7 @@ public enum TranslationFailure: Error, Equatable, Sendable {
     case timeout
     case network
     case streamInterrupted
+    case truncated
     case invalidResponse
     case cancelled
 

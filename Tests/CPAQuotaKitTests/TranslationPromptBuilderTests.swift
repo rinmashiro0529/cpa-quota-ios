@@ -64,6 +64,7 @@ private struct TranslationTransportResponse: Sendable {
     var statusCode: Int
     var retryAfter: String? = nil
     var body: String = ""
+    var moreChunks: [Data] = []
     var terminal: TranslationTransportTerminal = .finish
 }
 
@@ -71,6 +72,7 @@ private final class ScriptedTranslationTransport: TranslationTransport, @uncheck
     private let lock = NSLock()
     private let responses: [TranslationTransportResponse]
     private var openedRequests: [URLRequest] = []
+    private var cancellations = 0
 
     init(responses: [TranslationTransportResponse]) {
         self.responses = responses
@@ -78,6 +80,10 @@ private final class ScriptedTranslationTransport: TranslationTransport, @uncheck
 
     var requests: [URLRequest] {
         lock.withLock { openedRequests }
+    }
+
+    var cancelledExchanges: Int {
+        lock.withLock { cancellations }
     }
 
     func open(_ request: URLRequest) -> TranslationHTTPExchange {
@@ -95,6 +101,7 @@ private final class ScriptedTranslationTransport: TranslationTransport, @uncheck
             if !response.body.isEmpty {
                 continuation.yield(.bytes(Data(response.body.utf8)))
             }
+            for chunk in response.moreChunks { continuation.yield(.bytes(chunk)) }
             switch response.terminal {
             case .finish:
                 continuation.finish()
@@ -105,7 +112,10 @@ private final class ScriptedTranslationTransport: TranslationTransport, @uncheck
             }
         }
         continuation.onTermination = { @Sendable _ in task.cancel() }
-        return TranslationHTTPExchange(events: events, cancel: { task.cancel() })
+        return TranslationHTTPExchange(events: events, cancel: {
+            self.lock.withLock { self.cancellations += 1 }
+            task.cancel()
+        })
     }
 }
 
@@ -332,13 +342,15 @@ struct TranslationEventDecoderTests {
         #expect(decoder.done)
     }
 
-    @Test func thinkTagsSplitAcrossTextDeltasRouteReasoningAndAreStripped() throws {
+    @Test func onlyLeadingThinkTagsRouteReasoningAcrossTextDeltas() throws {
         let sse = """
-        data: {"choices":[{"delta":{"content":"before<thi"}}]}
+        data: {"choices":[{"delta":{"content":" <thi"}}]}
 
         data: {"choices":[{"delta":{"content":"nk>hidden</th"}}]}
 
-        data: {"choices":[{"delta":{"content":"ink>after"}}]}
+        data: {"choices":[{"delta":{"content":"ink>after<thi"}}]}
+
+        data: {"choices":[{"delta":{"content":"nk>literal</think>"}}]}
 
         data: [DONE]
 
@@ -349,8 +361,53 @@ struct TranslationEventDecoderTests {
         try decoder.consume(Data(sse.utf8))
         try decoder.finish()
 
-        #expect(events == [.text("before"), .reasoning("hidden"), .text("after")])
+        let visible = events.compactMap { event -> String? in
+            if case .text(let text) = event { return text }
+            return nil
+        }.joined()
+        let reasoning = events.compactMap { event -> String? in
+            if case .reasoning(let text) = event { return text }
+            return nil
+        }.joined()
+        #expect(visible == " after<think>literal</think>")
+        #expect(reasoning == "hidden")
         #expect(decoder.done)
+    }
+
+    @Test(arguments: ["length", "content_filter", "tool_calls", "function_call"])
+    func openAITruncationFlushesPendingLiteralWithoutCompleting(reason: String) throws {
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: false) { events.append($0) }
+        let sse = """
+        data: {"choices":[{"delta":{"content":"<thi"}}]}
+
+        data: {"choices":[{"finish_reason":"\(reason)"}]}
+
+        data: [DONE]
+
+        """
+        #expect(throws: TranslationFailure.truncated) {
+            try decoder.consume(Data(sse.utf8))
+            try decoder.finish()
+        }
+        #expect(events == [.text("<thi")])
+        #expect(!decoder.done)
+    }
+
+    @Test(arguments: ["max_tokens", "refusal", "tool_use", "model_context_window_exceeded"])
+    func anthropicTruncationIsNotASuccessEvenWithoutText(reason: String) throws {
+        var decoder = TranslationEventDecoder(anthropic: true) { _ in }
+        let sse = """
+        data: {"type":"message_delta","delta":{"stop_reason":"\(reason)"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        #expect(throws: TranslationFailure.truncated) {
+            try decoder.consume(Data(sse.utf8))
+            try decoder.finish()
+        }
+        #expect(!decoder.done)
     }
 
     @Test func openAIPrematureEOFAfterTextDeltaIsStreamInterrupted() throws {
@@ -379,7 +436,9 @@ struct TranslationEventDecoderTests {
         let sse = """
         data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"考虑"}}
 
-        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"<think>你好</think>"}}
+
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
 
         data: {"type":"message_stop"}
 
@@ -390,7 +449,7 @@ struct TranslationEventDecoderTests {
         try decoder.consume(Data(sse.utf8))
         try decoder.finish()
 
-        #expect(events == [.reasoning("考虑"), .text("你好")])
+        #expect(events == [.reasoning("考虑"), .text("<think>你好</think>")])
         #expect(decoder.done)
     }
 
@@ -461,7 +520,7 @@ struct URLSessionTranslationEngineTests {
 
     @Test(arguments: [400, 422])
     func reasoningParameterRejectionRetriesOnceWithoutReasoningEffort(status: Int) async throws {
-        let rejectionBody = #"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#
+        let rejectionBody = #"{"error":{"message":"参数无效"}}"#
         let sse = """
         data: {"choices":[{"delta":{"content":"ok"}}]}
 
@@ -507,8 +566,7 @@ struct URLSessionTranslationEngineTests {
         #expect(transport.requests.count == 1)
     }
 
-    @Test(arguments: [401, 404, 405, 501])
-    func claudeModelFallsBackToAnthropicMessages(status: Int) async throws {
+    @Test func claudeModelStartsWithAnthropicMessages() async throws {
         let anthropicSSE = """
         data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"考虑"}}
 
@@ -518,7 +576,6 @@ struct URLSessionTranslationEngineTests {
 
         """
         let transport = ScriptedTranslationTransport(responses: [
-            TranslationTransportResponse(statusCode: status),
             TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
         ])
         let engine = URLSessionTranslationEngine(transport: transport)
@@ -530,25 +587,57 @@ struct URLSessionTranslationEngineTests {
         #expect(observed.failure == nil)
         #expect(observed.events == [.reasoning("考虑"), .text("你好")])
         let requests = transport.requests
-        #expect(requests.count == 2)
+        #expect(requests.count == 1)
         let first = try #require(requests.first)
-        let second = try #require(requests.dropFirst().first)
-        #expect(first.url?.absoluteString == "https://cpa.example.com/v1/chat/completions")
-        #expect(second.url?.absoluteString == "https://cpa.example.com/v1/messages")
-        #expect(second.value(forHTTPHeaderField: "x-api-key") == "sk-test-1234")
-        #expect(second.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
-        #expect(second.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(first.url?.absoluteString == "https://cpa.example.com/v1/messages")
+        #expect(first.value(forHTTPHeaderField: "x-api-key") == "sk-test-1234")
+        #expect(first.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01")
+        #expect(first.value(forHTTPHeaderField: "Authorization") == nil)
 
-        let body = try translationRequestJSONObject(second)
+        let body = try translationRequestJSONObject(first)
         #expect(body["model"] as? String == "claude-sonnet-4")
         #expect(body["stream"] as? Bool == true)
         #expect(body["system"] as? String == "system instructions")
-        #expect(body["max_tokens"] as? Int == 4096)
+        #expect(body["max_tokens"] as? Int == 16_384)
         #expect(!body.keys.contains("reasoning_effort"))
         let messages = try #require(body["messages"] as? [[String: Any]])
         #expect(messages.count == 1)
         #expect(messages[0]["role"] as? String == "user")
         #expect(messages[0]["content"] as? String == "user prompt")
+    }
+
+    @Test func claudeAuthenticationFailureNeverSwitchesProtocol() async throws {
+        let transport = ScriptedTranslationTransport(responses: [.init(statusCode: 401)])
+        let observed = await collectTranslationEvents(URLSessionTranslationEngine(transport: transport)
+            .stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4")))
+        #expect(observed.failure == .unauthorized(statusCode: 401))
+        #expect(transport.requests.compactMap(\.url?.path) == ["/v1/messages"])
+    }
+
+    @Test func anthropicParameterErrorDoesNotRejectTheEndpoint() async throws {
+        let transport = ScriptedTranslationTransport(responses: [
+            .init(statusCode: 400, body: "Unsupported max_tokens value on the messages endpoint")
+        ])
+        let observed = await collectTranslationEvents(URLSessionTranslationEngine(transport: transport)
+            .stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4")))
+        #expect(observed.failure == .upstream(statusCode: 400))
+        #expect(transport.requests.count == 1)
+    }
+
+    @Test(arguments: [404, 405, 501, 400, 422])
+    func unsupportedAnthropicEndpointFallsBackOnceWithoutReasoningHint(status: Int) async throws {
+        let transport = ScriptedTranslationTransport(responses: [
+            .init(statusCode: status, body: "Use /v1/chat/completions instead of /v1/messages"),
+            .init(statusCode: 422, body: "Use the messages endpoint")
+        ])
+        let observed = await collectTranslationEvents(URLSessionTranslationEngine(transport: transport)
+            .stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4")))
+        #expect(observed.failure == .upstream(statusCode: 422))
+        #expect(transport.requests.compactMap(\.url?.path) == ["/v1/messages", "/v1/chat/completions"])
+        let fallback = try #require(transport.requests.last)
+        let body = try translationRequestJSONObject(fallback)
+        #expect(!body.keys.contains("reasoning_effort"))
+        #expect(fallback.value(forHTTPHeaderField: "x-api-key") == nil)
     }
 
     @Test func explicitMessagesValidationErrorFallsBackToAnthropicWire() async throws {
@@ -560,20 +649,41 @@ struct URLSessionTranslationEngineTests {
 
         """
         let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 400),
             TranslationTransportResponse(statusCode: 422, body: rejectionBody),
             TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
         ])
         let engine = URLSessionTranslationEngine(transport: transport)
 
         let observed = await collectTranslationEvents(
-            engine.stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4", modelOwnedBy: "anthropic"))
+            engine.stream(try makeTranslationEngineRequest())
         )
 
         #expect(observed.failure == nil)
         #expect(observed.events == [.text("你好")])
         let requests = transport.requests
-        #expect(requests.count == 2)
-        #expect(requests.last?.url?.absoluteString == "https://cpa.example.com/v1/messages")
+        #expect(requests.compactMap(\.url?.path) == ["/v1/chat/completions", "/v1/chat/completions", "/v1/messages"])
+    }
+
+    @Test(arguments: [false, true])
+    func rawBudgetCountsAllChunksAndCancelsExchange(overflow: Bool) async throws {
+        let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n"
+        let terminal = "data: [DONE]\n\n"
+        let budget = 2_097_152
+        let commentBytes = budget - partial.utf8.count - terminal.utf8.count + (overflow ? 1 : 0)
+        // Each comment line is below the independent SSE line limit.
+        let chunks = [commentBytes / 3, commentBytes / 3, commentBytes - 2 * (commentBytes / 3)].map {
+            Data((":" + String(repeating: "a", count: $0 - 2) + "\n").utf8)
+        }
+        let transport = ScriptedTranslationTransport(responses: [
+            .init(statusCode: 200, moreChunks: chunks + [Data((partial + terminal).utf8)])
+        ])
+        let observed = await collectTranslationEvents(URLSessionTranslationEngine(transport: transport)
+            .stream(try makeTranslationEngineRequest()))
+        #expect(observed.events == [.text("partial")])
+        #expect(observed.failure == (overflow ? TranslationFailure.truncated : nil))
+        #expect(transport.requests.count == 1)
+        #expect(transport.cancelledExchanges == 1)
     }
 
     @Test func httpFailuresMapToTranslationFailureCases() async throws {

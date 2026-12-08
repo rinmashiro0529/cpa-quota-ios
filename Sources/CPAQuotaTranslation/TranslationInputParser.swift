@@ -19,8 +19,7 @@ public struct ParsedTranslationInput: Equatable, Sendable {
 }
 
 public enum TranslationInputParser {
-    /// Splits `rawInput` at the last `//` that appears either at the start of
-    /// the string or immediately after whitespace.
+    /// Only the last line can contain a directive, at its start or after whitespace.
     public static func parse(_ rawInput: String) -> ParsedTranslationInput {
         let delimiterIndex = lastDirectiveDelimiterIndex(in: rawInput)
         guard let delimiterIndex else {
@@ -41,10 +40,11 @@ public enum TranslationInputParser {
     }
 
     private static func lastDirectiveDelimiterIndex(in text: String) -> String.Index? {
+        let lineStart = text.lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
         var searchEnd = text.endIndex
-        while let range = text.range(of: "//", options: .backwards, range: text.startIndex..<searchEnd) {
+        while let range = text.range(of: "//", options: .backwards, range: lineStart..<searchEnd) {
             let start = range.lowerBound
-            if start == text.startIndex {
+            if start == lineStart {
                 return start
             }
             let prevIndex = text.index(before: start)

@@ -429,6 +429,11 @@ public final class CPAQuotaSession {
         public let isSyncedForCurrentServer: Bool
         public let isReady: Bool
         public let blockingReason: String?
+        /// The last write or clear of the shared snapshot failed, so the
+        /// extension may still read a stale or foreign configuration.
+        public let isSyncFailed: Bool
+        /// Model ID in the on-disk snapshot for the current server, if any.
+        public let syncedModelID: String?
 
         public init(
             isEnabled: Bool,
@@ -440,7 +445,9 @@ public final class CPAQuotaSession {
             syncedAt: Date?,
             isSyncedForCurrentServer: Bool,
             isReady: Bool,
-            blockingReason: String?
+            blockingReason: String?,
+            isSyncFailed: Bool = false,
+            syncedModelID: String? = nil
         ) {
             self.isEnabled = isEnabled
             self.isConnectionRemembered = isConnectionRemembered
@@ -452,8 +459,20 @@ public final class CPAQuotaSession {
             self.isSyncedForCurrentServer = isSyncedForCurrentServer
             self.isReady = isReady
             self.blockingReason = blockingReason
+            self.isSyncFailed = isSyncFailed
+            self.syncedModelID = syncedModelID
         }
     }
+
+    public enum TranslationSyncError: Equatable, Sendable {
+        case writeFailed
+        case clearFailed
+    }
+
+    /// Outcome of the most recent write or clear of the shared translation snapshot.
+    public private(set) var lastTranslationSyncError: TranslationSyncError?
+    /// Bumped after every shared snapshot write or clear attempt so observers re-read disk state.
+    public private(set) var translationSyncRevision: UInt64 = 0
 
     @ObservationIgnored private var chatBindingTask: Task<Void, Never>?
     @ObservationIgnored private var boundChatTarget: (server: CPAServer, remembered: Bool)?
@@ -483,6 +502,12 @@ public final class CPAQuotaSession {
         chatBindingTask?.cancel()
         chatWorkspace.unbind()
         guard let target else { return }
+        // The extension must never keep using another server's snapshot (or one
+        // for a connection that is no longer remembered) while the new binding loads.
+        if let existing = translationConfigStore.read(),
+           existing.server.identifier != target.server.identifier || !target.remembered {
+            clearTranslationConfiguration()
+        }
         let boundServer = target.server
         let chatWorkspace = self.chatWorkspace
         // An unremembered connection keeps its chat client key in memory only.
@@ -606,11 +631,14 @@ public final class CPAQuotaSession {
     }
 
     public var systemTranslationReadiness: SystemTranslationReadiness {
+        // Track sync attempts so SwiftUI re-reads the snapshot after each write or clear.
+        _ = translationSyncRevision
         let syncedConfig = translationConfigStore.read()
         let serverIdentifier = chatWorkspace.server?.identifier
-        let isSyncedForCurrentServer = syncedConfig != nil
+        let isSameServerSnapshot = syncedConfig != nil
             && serverIdentifier != nil
             && syncedConfig?.server.identifier == serverIdentifier
+        let syncedModelID = isSameServerSnapshot ? syncedConfig?.modelID : nil
         let isEnabled = chatWorkspace.settings.isSystemTranslationEnabled
         let isConnectionRemembered = chatWorkspace.persistsKey && chatWorkspace.server != nil
         let isAPIKeyReady: Bool
@@ -619,11 +647,35 @@ public final class CPAQuotaSession {
         } else {
             isAPIKeyReady = false
         }
-        let isModelReady = chatWorkspace.resolvedTranslationModel != nil || isSyncedForCurrentServer
-        let effectiveModelID = chatWorkspace.resolvedTranslationModel?.id
-            ?? (isSyncedForCurrentServer ? syncedConfig?.modelID : nil)
+        let resolvedModel = chatWorkspace.resolvedTranslationModel
+        let isCatalogKnownEmpty = chatWorkspace.modelListState == .loaded && resolvedModel == nil
+        let isWriteFailed = lastTranslationSyncError == .writeFailed
+        // A readable snapshot that should be gone: a failed clear, or sharing turned off.
+        let isClearPending = syncedConfig != nil
+            && (lastTranslationSyncError == .clearFailed
+                || (chatWorkspace.isLoaded && !isEnabled))
+        let isSyncFailed = isWriteFailed || isClearPending
+        let snapshotMatchesPreferences = syncedConfig?.defaultInstruction == desiredTranslationDefaultInstruction
+            && syncedConfig?.themeMode == themeMode.rawValue
+        let isSyncedForCurrentServer: Bool
+        if let resolvedModel {
+            isSyncedForCurrentServer = isSameServerSnapshot
+                && syncedConfig?.modelID == resolvedModel.id
+                && snapshotMatchesPreferences
+                && !isWriteFailed
+        } else {
+            isSyncedForCurrentServer = isSameServerSnapshot
+                && !isCatalogKnownEmpty
+                && snapshotMatchesPreferences
+                && !isWriteFailed
+        }
+        let isModelReady = resolvedModel != nil || (isSameServerSnapshot && !isCatalogKnownEmpty)
+        // After a failed sync, report the model the extension actually reads from disk.
+        let effectiveModelID: String? = isSyncFailed
+            ? (syncedModelID ?? resolvedModel?.id)
+            : (resolvedModel?.id ?? (isModelReady ? syncedModelID : nil))
         let isCustomModelFallbackActive = chatWorkspace.isCustomTranslationModelUnavailable
-        let syncedAt = isSyncedForCurrentServer ? syncedConfig?.updatedAt : nil
+        let syncedAt = isSameServerSnapshot ? syncedConfig?.updatedAt : nil
         let isReady = chatWorkspace.isLoaded
             && !chatWorkspace.settingsLoadFailed
             && isEnabled
@@ -631,6 +683,7 @@ public final class CPAQuotaSession {
             && isAPIKeyReady
             && isModelReady
             && isSyncedForCurrentServer
+            && !isSyncFailed
 
         let blockingReason: String?
         if !chatWorkspace.isLoaded {
@@ -638,7 +691,11 @@ public final class CPAQuotaSession {
         } else if chatWorkspace.settingsLoadFailed {
             blockingReason = "对话设置读取失败，无法确认翻译偏好。"
         } else if !isEnabled {
-            blockingReason = "系统翻译共享已关闭。"
+            blockingReason = isClearPending
+                ? "系统翻译共享已关闭，但旧翻译配置清除失败，扩展可能仍在使用旧配置。"
+                : "系统翻译共享已关闭。"
+        } else if isClearPending {
+            blockingReason = "翻译配置清除失败，扩展可能仍在使用旧配置。"
         } else if !isConnectionRemembered {
             if chatWorkspace.server == nil, currentServer != nil || savedServer != nil {
                 blockingReason = "正在恢复已保存的连接。"
@@ -662,9 +719,15 @@ public final class CPAQuotaSession {
                 blockingReason = "正在读取可用模型。"
             } else if case .failed = chatWorkspace.modelListState {
                 blockingReason = "模型列表读取失败，且没有当前服务器的已同步配置。"
+            } else if isCatalogKnownEmpty {
+                blockingReason = "当前服务器没有可用于系统翻译的模型。"
             } else {
                 blockingReason = "可用翻译模型尚未就绪。"
             }
+        } else if isWriteFailed {
+            blockingReason = syncedConfig != nil
+                ? "翻译配置写入失败，扩展可能仍在使用旧配置。"
+                : "翻译配置写入失败。"
         } else if !isSyncedForCurrentServer {
             blockingReason = "翻译配置尚未同步到系统扩展。"
         } else {
@@ -681,65 +744,149 @@ public final class CPAQuotaSession {
             syncedAt: syncedAt,
             isSyncedForCurrentServer: isSyncedForCurrentServer,
             isReady: isReady,
-            blockingReason: blockingReason
+            blockingReason: blockingReason,
+            isSyncFailed: isSyncFailed,
+            syncedModelID: syncedModelID
         )
     }
 
     public func synchronizeTranslationConfiguration() {
+        // Drop another server's snapshot before any readiness gate below can return early.
+        if let activeServer = boundChatTarget?.server ?? currentServer,
+           let existing = translationConfigStore.read(),
+           existing.server.identifier != activeServer.identifier {
+            clearTranslationConfiguration()
+        }
         if chatWorkspace.isLoaded && !chatWorkspace.settings.isSystemTranslationEnabled {
-            try? translationConfigStore.clear()
+            clearTranslationConfiguration()
             return
         }
         guard chatWorkspace.persistsKey else {
-            try? translationConfigStore.clear()
+            clearTranslationConfiguration()
             return
         }
         if currentServer == nil && savedServer == nil {
-            try? translationConfigStore.clear()
+            clearTranslationConfiguration()
             return
         }
         if case .missingKey = chatWorkspace.credentialState {
-            try? translationConfigStore.clear()
+            clearTranslationConfiguration()
             return
         }
         guard chatWorkspace.isLoaded, !chatWorkspace.settingsLoadFailed else { return }
         guard let server = chatWorkspace.server else { return }
         guard case .ready = chatWorkspace.credentialState else { return }
+        let defaultInstruction = desiredTranslationDefaultInstruction
         guard let model = chatWorkspace.resolvedTranslationModel else {
-            guard let existing = translationConfigStore.read(),
-                  existing.server.identifier != server.identifier else { return }
-            try? translationConfigStore.clear()
+            guard let existing = translationConfigStore.read() else { return }
+            // A foreign snapshot, or a loaded catalog with no usable model, must not survive.
+            guard existing.server.identifier == server.identifier,
+                  chatWorkspace.modelListState != .loaded else {
+                clearTranslationConfiguration()
+                return
+            }
+            // While the catalog is unknown, keep the same-server model but carry
+            // over default instruction and theme changes.
+            guard existing.defaultInstruction != defaultInstruction
+                    || existing.themeMode != themeMode.rawValue else { return }
+            writeTranslationConfiguration(
+                server: server,
+                modelID: existing.modelID,
+                modelOwnedBy: existing.modelOwnedBy,
+                availableModels: existing.availableModels,
+                defaultInstruction: defaultInstruction
+            )
             return
         }
-        guard let config = try? TranslationSharedConfiguration(
+        writeTranslationConfiguration(
             server: server,
             modelID: model.id,
             modelOwnedBy: model.ownedBy,
             availableModels: chatWorkspace.models,
-            defaultInstruction: chatWorkspace.settings.translationDefaultInstruction
-                ?? TranslationPromptBuilder.defaultBaseInstruction,
+            defaultInstruction: defaultInstruction
+        )
+    }
+
+    private var desiredTranslationDefaultInstruction: String {
+        TranslationPromptBuilder.effectiveDefaultInstruction(
+            chatWorkspace.settings.translationDefaultInstruction ?? ""
+        )
+    }
+
+    private func writeTranslationConfiguration(
+        server: CPAServer,
+        modelID: String,
+        modelOwnedBy: String?,
+        availableModels: [CPAModel],
+        defaultInstruction: String
+    ) {
+        guard let config = try? TranslationSharedConfiguration(
+            server: server,
+            modelID: modelID,
+            modelOwnedBy: modelOwnedBy,
+            availableModels: Self.translationCandidateModels(availableModels, keeping: modelID),
+            defaultInstruction: defaultInstruction,
             themeMode: themeMode.rawValue
         ) else {
             try? translationConfigStore.clear()
+            recordTranslationSync(.writeFailed)
             return
         }
         do {
             try translationConfigStore.write(config)
-        } catch {
+            recordTranslationSync(nil)
+        } catch TranslationSharedConfigError.invalidConfiguration where !config.availableModels.isEmpty {
             // If an unusually large model catalog pushes encoded JSON past the
             // fail-closed size ceiling, fall back to syncing the active model alone
             // so system translation stays functional.
-            if !config.availableModels.isEmpty,
-               let fallbackConfig = try? TranslationSharedConfiguration(
-                   server: server,
-                   modelID: model.id,
-                   modelOwnedBy: model.ownedBy,
-                   availableModels: [],
-                   defaultInstruction: config.defaultInstruction,
-                   themeMode: config.themeMode
-               ) {
-                try? translationConfigStore.write(fallbackConfig)
+            do {
+                let fallbackConfig = try TranslationSharedConfiguration(
+                    server: server,
+                    modelID: config.modelID,
+                    modelOwnedBy: config.modelOwnedBy,
+                    availableModels: [],
+                    defaultInstruction: config.defaultInstruction,
+                    themeMode: config.themeMode
+                )
+                try translationConfigStore.write(fallbackConfig)
+                recordTranslationSync(nil)
+            } catch {
+                recordTranslationSync(.writeFailed)
             }
+        } catch {
+            recordTranslationSync(.writeFailed)
+        }
+    }
+
+    private func clearTranslationConfiguration() {
+        do {
+            try translationConfigStore.clear()
+            recordTranslationSync(nil)
+        } catch {
+            recordTranslationSync(.clearFailed)
+        }
+    }
+
+    private func recordTranslationSync(_ error: TranslationSyncError?) {
+        lastTranslationSyncError = error
+        translationSyncRevision &+= 1
+    }
+
+    /// Drops catalog entries that clearly cannot translate text (embeddings,
+    /// speech, image or video generation, moderation, reranking). The selected
+    /// model is always kept.
+    nonisolated static func translationCandidateModels(
+        _ models: [CPAModel],
+        keeping selectedModelID: String
+    ) -> [CPAModel] {
+        let nonTranslationMarkers = [
+            "embedding", "whisper", "tts", "dall-e", "moderation", "rerank",
+            "audio-", "image-generation", "imagen", "sora", "transcribe", "gpt-image"
+        ]
+        return models.filter { model in
+            guard model.id != selectedModelID else { return true }
+            let lowercaseID = model.id.lowercased()
+            return !nonTranslationMarkers.contains { lowercaseID.contains($0) }
         }
     }
 

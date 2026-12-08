@@ -79,6 +79,10 @@ struct TranslationLanguageTests {
         #expect(chinese.source == .language(.en))
         #expect(chinese.target == .language(.zhHans))
 
+        let traditionalChinese = TranslationLanguageSwap.swapped(source: .language(.zhHant), target: .smartZhEn)
+        #expect(traditionalChinese.source == .language(.en))
+        #expect(traditionalChinese.target == .language(.zhHant))
+
         let japanese = TranslationLanguageSwap.swapped(source: .language(.ja), target: .smartZhEn)
         #expect(japanese.source == .language(.zhHans))
         #expect(japanese.target == .language(.ja))

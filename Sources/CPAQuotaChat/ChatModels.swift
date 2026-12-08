@@ -413,6 +413,9 @@ public struct ChatSettings: Codable, Equatable, Sendable {
     public var translationEnabled: Bool?
     public var translationModelID: String?
     public var translationModelIDsByServer: [String: String]?
+    /// Servers that explicitly follow the chat default model and must not fall
+    /// back to the legacy global `translationModelID`.
+    public var translationFollowsDefaultServers: Set<String>?
     public var translationDefaultInstruction: String?
 
     public var isSystemTranslationEnabled: Bool {
@@ -421,9 +424,13 @@ public struct ChatSettings: Codable, Equatable, Sendable {
     }
 
     public func configuredTranslationModelID(for serverIdentifier: String?) -> String? {
-        if let serverIdentifier,
-           let configured = translationModelIDsByServer?[serverIdentifier] {
-            return configured
+        if let serverIdentifier {
+            if let configured = translationModelIDsByServer?[serverIdentifier] {
+                return configured
+            }
+            if translationFollowsDefaultServers?.contains(serverIdentifier) == true {
+                return nil
+            }
         }
         return translationModelID
     }
@@ -437,12 +444,21 @@ public struct ChatSettings: Codable, Equatable, Sendable {
             var perServer = translationModelIDsByServer ?? [:]
             perServer[serverIdentifier] = modelID
             translationModelIDsByServer = perServer
+            if var following = translationFollowsDefaultServers {
+                following.remove(serverIdentifier)
+                translationFollowsDefaultServers = following.isEmpty ? nil : following
+            }
         } else {
             if var perServer = translationModelIDsByServer {
                 perServer.removeValue(forKey: serverIdentifier)
                 translationModelIDsByServer = perServer.isEmpty ? nil : perServer
             }
-            translationModelID = nil
+            // Keep the legacy global value for other servers; mark only this one as following the default.
+            if translationModelID != nil {
+                var following = translationFollowsDefaultServers ?? []
+                following.insert(serverIdentifier)
+                translationFollowsDefaultServers = following
+            }
         }
     }
 
@@ -453,7 +469,8 @@ public struct ChatSettings: Codable, Equatable, Sendable {
         translationEnabled: Bool? = nil,
         translationModelID: String? = nil,
         translationModelIDsByServer: [String: String]? = nil,
-        translationDefaultInstruction: String? = nil
+        translationDefaultInstruction: String? = nil,
+        translationFollowsDefaultServers: Set<String>? = nil
     ) {
         self.globalInstructions = globalInstructions
         self.isMemoryEnabled = isMemoryEnabled
@@ -465,6 +482,7 @@ public struct ChatSettings: Codable, Equatable, Sendable {
         self.translationModelID = translationModelID
         self.translationModelIDsByServer = translationModelIDsByServer
         self.translationDefaultInstruction = translationDefaultInstruction
+        self.translationFollowsDefaultServers = translationFollowsDefaultServers
     }
 }
 

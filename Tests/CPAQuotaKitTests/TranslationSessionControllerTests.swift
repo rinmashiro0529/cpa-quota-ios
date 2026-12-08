@@ -8,6 +8,7 @@ import CPAQuotaUI
 private enum TranslationStreamTerminal: Sendable {
     case finish
     case failNetwork
+    case fail(TranslationFailure)
     case hold
 }
 
@@ -41,10 +42,7 @@ private actor StubTranslationEngine: TranslationEngine {
     private(set) var recordedRequests: [TranslationRequest] = []
     private let responder: @Sendable (TranslationRequest, Int) -> TranslationStreamPlan
     private var firstChunkYielded = false
-    private var firstChunkWaiters: [CheckedContinuation<Void, Never>] = []
-    private var requestWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private var emittedEventCount = 0
-    private var eventWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
 
     init(responder: @escaping @Sendable (TranslationRequest, Int) -> TranslationStreamPlan) {
         self.responder = responder
@@ -75,6 +73,8 @@ private actor StubTranslationEngine: TranslationEngine {
                     continuation.finish()
                 case .failNetwork:
                     continuation.finish(throwing: URLError(.networkConnectionLost))
+                case .fail(let failure):
+                    continuation.finish(throwing: failure)
                 case .hold:
                     do {
                         try await Task.sleep(for: .seconds(30))
@@ -88,44 +88,35 @@ private actor StubTranslationEngine: TranslationEngine {
         }
     }
 
-    func waitForFirstChunk() async {
-        if firstChunkYielded { return }
-        await withCheckedContinuation { continuation in
-            if firstChunkYielded {
-                continuation.resume()
-            } else {
-                firstChunkWaiters.append(continuation)
-            }
+    func waitForFirstChunk(timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if firstChunkYielded { return true }
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        return firstChunkYielded
     }
 
-    func waitForRequestCount(_ count: Int) async {
-        if recordedRequests.count >= count { return }
-        await withCheckedContinuation { continuation in
-            if recordedRequests.count >= count {
-                continuation.resume()
-            } else {
-                requestWaiters.append((count: count, continuation: continuation))
-            }
+    func waitForRequestCount(_ count: Int, timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if recordedRequests.count >= count { return true }
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        return recordedRequests.count >= count
     }
 
-    func waitForEventCount(_ count: Int) async {
-        if emittedEventCount >= count { return }
-        await withCheckedContinuation { continuation in
-            if emittedEventCount >= count {
-                continuation.resume()
-            } else {
-                eventWaiters.append((count: count, continuation: continuation))
-            }
+    func waitForEventCount(_ count: Int, timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if emittedEventCount >= count { return true }
+            try? await Task.sleep(for: .milliseconds(10))
         }
+        return emittedEventCount >= count
     }
 
     private func record(_ request: TranslationRequest) -> Int {
         recordedRequests.append(request)
-        let ready = requestWaiters.filter { $0.count <= recordedRequests.count }
-        requestWaiters.removeAll { $0.count <= recordedRequests.count }
-        for waiter in ready { waiter.continuation.resume() }
         return recordedRequests.count
     }
 
@@ -135,16 +126,10 @@ private actor StubTranslationEngine: TranslationEngine {
 
     private func noteChunkYielded() {
         firstChunkYielded = true
-        let waiters = firstChunkWaiters
-        firstChunkWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
     }
 
     private func noteEventEmitted() {
         emittedEventCount += 1
-        let ready = eventWaiters.filter { $0.count <= emittedEventCount }
-        eventWaiters.removeAll { $0.count <= emittedEventCount }
-        for waiter in ready { waiter.continuation.resume() }
     }
 }
 
@@ -355,7 +340,7 @@ struct TranslationSessionControllerTests {
         #expect(configStore.reads == 1)
         #expect(preferencesStore.reads == 1)
 
-        await engine.waitForRequestCount(1)
+        #expect(await engine.waitForRequestCount(1))
         let requests = await engine.recordedRequests
         #expect(requests.first?.modelID == overrideModel.id)
         #expect(requests.first?.modelOwnedBy == overrideModel.ownedBy)
@@ -386,7 +371,7 @@ struct TranslationSessionControllerTests {
         #expect(emptyController.phase == .idle)
     }
 
-    @Test func firstVisibleDeltaPublishesImmediatelyAndStopFlushesBufferedDeltas() async throws {
+    @Test func firstVisibleDeltaPublishesImmediatelyAndStopPreservesPublishedDeltas() async throws {
         let gate = TestGate()
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(
@@ -399,14 +384,15 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForEventCount(1)
+        #expect(await fixture.engine.waitForEventCount(1))
         let publishedFirst = await waitUntil { fixture.controller.currentResultText == "你" }
         #expect(publishedFirst)
         #expect(fixture.controller.isStreaming)
 
         await gate.open()
-        await fixture.engine.waitForEventCount(2)
-        try? await Task.sleep(for: .milliseconds(5))
+        #expect(await fixture.engine.waitForEventCount(2))
+        let publishedSecond = await waitUntil { fixture.controller.currentResultText == "你好" }
+        #expect(publishedSecond)
         fixture.controller.stopStreaming()
 
         #expect(fixture.controller.phase == .stopped(partialText: "你好"))
@@ -518,7 +504,7 @@ struct TranslationSessionControllerTests {
         #expect(fixture.controller.parsedInput.sourceText == "Hello! Let's verify CPA Quota translation.")
         #expect(fixture.controller.parsedInput.customDirective == "翻译成日文")
 
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         let completed = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -548,7 +534,7 @@ struct TranslationSessionControllerTests {
         #expect(fixture.controller.activeDirective == "翻译成日文")
         #expect(fixture.controller.parsedInput.sourceText == "hello")
 
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         let completed = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -575,7 +561,7 @@ struct TranslationSessionControllerTests {
         fixture.controller.sourceText = "hello // 翻译成日文"
         fixture.controller.applyEditsAndTranslate()
 
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         let firstCompleted = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -583,7 +569,7 @@ struct TranslationSessionControllerTests {
         #expect(firstCompleted)
 
         fixture.controller.submitCurrentTranslation()
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         let secondCompleted = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -611,7 +597,7 @@ struct TranslationSessionControllerTests {
         fixture.controller.sourceText = "hello // 翻译成日文"
         fixture.controller.applyEditsAndTranslate()
 
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         let firstCompleted = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -624,7 +610,7 @@ struct TranslationSessionControllerTests {
         #expect(fixture.controller.sourceText == "hello")
         #expect(fixture.controller.activeDirective == nil)
 
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         let secondCompleted = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -665,7 +651,7 @@ struct TranslationSessionControllerTests {
         #expect(!fixture.controller.isEditingInput)
         #expect(fixture.controller.activeDirective == "翻译成日文")
 
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         let completed = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -718,7 +704,7 @@ struct TranslationSessionControllerTests {
 
         await fixture.controller.loadAndStart(initialText: "let x = 1 // counter")
         #expect(!fixture.controller.usesManualDirectiveParsing)
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
 
         fixture.controller.beginEditing()
         fixture.controller.applyEditsAndTranslate()
@@ -726,12 +712,79 @@ struct TranslationSessionControllerTests {
         #expect(fixture.controller.activeDirective == nil)
         #expect(fixture.controller.sourceText == "let x = 1 // counter")
 
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         let requests = await fixture.engine.recordedRequests
         #expect(requests.count == 2)
         let secondRequest = try #require(requests.dropFirst().first)
         #expect(secondRequest.prompt.contains("let x = 1 // counter"))
         #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+    }
+
+    @Test func editedCodeCommentDoesNotPromoteTrailingCommentToDirective() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "let x = 1 // counter")
+        #expect(await fixture.engine.waitForRequestCount(1))
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "let x = 2 // counter"
+        #expect(fixture.controller.previewedEditedDirective == nil)
+        #expect(fixture.controller.hasSendableEditedDraft)
+
+        fixture.controller.applyEditsAndTranslate()
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == nil)
+
+        #expect(await fixture.engine.waitForRequestCount(2))
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("let x = 2 // counter"))
+        #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+    }
+
+    @Test func unchangedLeadingCommentEditRemainsSendableVerbatimSource() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "// TODO")
+        fixture.controller.beginEditing()
+
+        #expect(fixture.controller.hasSendableEditedDraft)
+        #expect(fixture.controller.previewedEditedDirective == nil)
+        #expect(fixture.controller.parsedEditedDraft.sourceText == "// TODO")
+    }
+
+    @Test func addingTrailingDirectiveDuringSystemSelectionEditEnablesParsing() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["こんにちは"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        #expect(await fixture.engine.waitForRequestCount(1))
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "hello // 译为日语"
+        #expect(fixture.controller.previewedEditedDirective == "译为日语")
+
+        fixture.controller.applyEditsAndTranslate()
+        #expect(fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == "译为日语")
+
+        #expect(await fixture.engine.waitForRequestCount(2))
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 2)
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("<custom_instruction>"))
+        #expect(secondRequest.prompt.contains("译为日语"))
+        #expect(secondRequest.prompt.contains("hello"))
+        #expect(!secondRequest.prompt.contains("// 译为日语"))
     }
 
     @Test func emptyOrWhitespaceOnlyCompletionFailsAsInvalidResponse() async throws {
@@ -744,6 +797,7 @@ struct TranslationSessionControllerTests {
             let fixture = try await makeTranslationControllerFixture { _, _ in
                 TranslationStreamPlan(events: events, terminal: .finish)
             }
+            defer { fixture.cleanup() }
             await fixture.controller.loadAndStart(initialText: "hello")
 
             let failed = await waitUntil {
@@ -753,7 +807,6 @@ struct TranslationSessionControllerTests {
             #expect(failed)
             #expect(fixture.controller.phase == .failed(failure: .invalidResponse, partialText: ""))
             #expect(!fixture.controller.isThinkingOnly)
-            fixture.cleanup()
         }
     }
 
@@ -816,7 +869,7 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForFirstChunk()
+        #expect(await fixture.engine.waitForFirstChunk())
         let receivedFirstChunk = await waitUntil { fixture.controller.currentResultText == "你" }
         #expect(receivedFirstChunk)
         #expect(fixture.controller.isStreaming)
@@ -842,7 +895,7 @@ struct TranslationSessionControllerTests {
         #expect(!fixture.controller.isEditingInput)
         #expect(fixture.controller.activeDirective == "翻译到日语")
 
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         let completed = await waitUntil {
             if case .completed = fixture.controller.phase { return true }
             return false
@@ -891,7 +944,7 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForFirstChunk()
+        #expect(await fixture.engine.waitForFirstChunk())
         let received = await waitUntil { fixture.controller.currentResultText == "你" }
         #expect(received)
 
@@ -923,6 +976,28 @@ struct TranslationSessionControllerTests {
         #expect(!fixture.controller.canCopyOrReplace)
     }
 
+    @Test func truncatedFailureAllowsCopyButBlocksBlindReplacement() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.text("半截译文")],
+                terminal: .fail(TranslationFailure.truncated)
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let failed = await waitUntil {
+            if case .failed = fixture.controller.phase { return true }
+            return false
+        }
+
+        #expect(failed)
+        #expect(fixture.controller.phase == .failed(failure: .truncated, partialText: "半截译文"))
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+        #expect(!fixture.controller.canCopyOrReplace)
+    }
+
     @Test func streamingPartialBlocksReplacement() async throws {
         let fixture = try await makeTranslationControllerFixture { _, _ in
             TranslationStreamPlan(
@@ -933,7 +1008,7 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForFirstChunk()
+        #expect(await fixture.engine.waitForFirstChunk())
         let received = await waitUntil { fixture.controller.currentResultText == "你" }
         #expect(received)
         #expect(fixture.controller.isStreaming)
@@ -949,23 +1024,23 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
 
         let zhEnPreset = try #require(
             TranslationQuickPreset.builtInPresets.first { $0.id == "zh-en" }
         )
         fixture.controller.applyPreset(zhEnPreset)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         #expect(fixture.controller.activeQuickPresetID == "zh-en")
 
         fixture.controller.selectSourceLanguage(.language(.ja))
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         fixture.controller.selectTargetLanguage(.language(.fr))
-        await fixture.engine.waitForRequestCount(4)
+        #expect(await fixture.engine.waitForRequestCount(4))
         fixture.controller.swapLanguages()
-        await fixture.engine.waitForRequestCount(5)
+        #expect(await fixture.engine.waitForRequestCount(5))
         fixture.controller.selectStyleMode(.polish)
-        await fixture.engine.waitForRequestCount(6)
+        #expect(await fixture.engine.waitForRequestCount(6))
 
         let stored = try #require(fixture.preferencesStore.read())
         #expect(stored.source == .language(.fr))
@@ -983,7 +1058,7 @@ struct TranslationSessionControllerTests {
         #expect(restoredController.targetLanguage == .language(.ja))
         #expect(restoredController.styleMode == .polish)
 
-        await fixture.engine.waitForRequestCount(7)
+        #expect(await fixture.engine.waitForRequestCount(7))
         let requests = await fixture.engine.recordedRequests
         let restoredRequest = try #require(requests.last)
         #expect(restoredRequest.instructions.contains("源语言：French（法语）"))
@@ -1005,7 +1080,7 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         #expect(fixture.controller.selectedModelID == nil)
         #expect(fixture.controller.activeModelID == "gpt-4.1-mini")
         #expect(fixture.controller.availableModels == catalog)
@@ -1013,7 +1088,7 @@ struct TranslationSessionControllerTests {
         fixture.controller.selectModel(catalog[1])
         #expect(fixture.controller.selectedModelID == "claude-sonnet-4")
         #expect(fixture.controller.activeModel == catalog[1])
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         let requests = await fixture.engine.recordedRequests
         #expect(requests.count == 2)
@@ -1043,9 +1118,9 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(catalog[1])
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         let reloadedController = TranslationSessionController(
             configStore: fixture.configStore,
@@ -1057,7 +1132,7 @@ struct TranslationSessionControllerTests {
 
         #expect(reloadedController.selectedModelID == "claude-sonnet-4")
         #expect(reloadedController.activeModel == catalog[1])
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         let requests = await fixture.engine.recordedRequests
         #expect(requests[2].modelID == "claude-sonnet-4")
         #expect(requests[2].modelOwnedBy == "anthropic")
@@ -1078,9 +1153,9 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         let server = try #require(fixture.configStore.read()?.server)
         let updatedConfig = try TranslationSharedConfiguration(
@@ -1104,7 +1179,7 @@ struct TranslationSessionControllerTests {
 
         #expect(reloadedController.selectedModelID == nil)
         #expect(reloadedController.activeModelID == "new-base-model")
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         let requests = await fixture.engine.recordedRequests
         #expect(requests[2].modelID == "new-base-model")
         #expect(requests[2].modelOwnedBy == "new-base-owner")
@@ -1125,9 +1200,9 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         let newServer = try CPAServer(baseURL: "https://other-cpa.example.com")
         let newConfig = try TranslationSharedConfiguration(
@@ -1155,7 +1230,7 @@ struct TranslationSessionControllerTests {
 
         #expect(reloadedController.selectedModelID == nil)
         #expect(reloadedController.activeModelID == "other-server-model")
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         let requests = await fixture.engine.recordedRequests
         #expect(requests[2].modelID == "other-server-model")
         #expect(requests[2].modelOwnedBy == "other-owner")
@@ -1176,9 +1251,9 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         let server = try #require(fixture.configStore.read()?.server)
         let updatedConfig = try TranslationSharedConfiguration(
@@ -1199,7 +1274,7 @@ struct TranslationSessionControllerTests {
 
         #expect(reloadedController.selectedModelID == nil)
         #expect(reloadedController.activeModelID == "gpt-4.1-mini")
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         let requests = await fixture.engine.recordedRequests
         #expect(requests[2].modelID == "gpt-4.1-mini")
         #expect(requests[2].modelOwnedBy == "base-owner")
@@ -1220,14 +1295,14 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
 
         fixture.controller.selectTargetLanguage(.language(.ja))
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         fixture.controller.selectStyleMode(.formal)
-        await fixture.engine.waitForRequestCount(4)
+        #expect(await fixture.engine.waitForRequestCount(4))
 
         let config = try #require(fixture.configStore.read())
         let stored = try #require(fixture.preferencesStore.read())
@@ -1257,22 +1332,22 @@ struct TranslationSessionControllerTests {
         defer { fixture.cleanup() }
 
         await fixture.controller.loadAndStart(initialText: "hello")
-        await fixture.engine.waitForRequestCount(1)
+        #expect(await fixture.engine.waitForRequestCount(1))
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(2)
+        #expect(await fixture.engine.waitForRequestCount(2))
         #expect(fixture.controller.selectedModelID == overrideModel.id)
 
         fixture.controller.selectModel(defaultModel)
         #expect(fixture.controller.selectedModelID == nil)
         #expect(fixture.controller.activeModel == defaultModel)
-        await fixture.engine.waitForRequestCount(3)
+        #expect(await fixture.engine.waitForRequestCount(3))
         let stored = try #require(fixture.preferencesStore.read())
         #expect(stored.selectedModelID == nil)
         #expect(stored.selectedModelServerID == nil)
         #expect(stored.baseConfigModelID == nil)
 
         fixture.controller.selectModel(overrideModel)
-        await fixture.engine.waitForRequestCount(4)
+        #expect(await fixture.engine.waitForRequestCount(4))
         #expect(fixture.controller.selectedModelID == overrideModel.id)
         fixture.controller.resetPreferencesToDefault()
         #expect(fixture.controller.selectedModelID == nil)
@@ -1281,6 +1356,80 @@ struct TranslationSessionControllerTests {
         let requests = await fixture.engine.recordedRequests
         #expect(requests[2].modelID == defaultModel.id)
         #expect(requests[2].modelOwnedBy == defaultModel.ownedBy)
+    }
+
+    @Test func liveControllerSubmitAfterSharedConfigurationRevokedStopsWithoutNewRequest() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        #expect(await fixture.engine.waitForRequestCount(1))
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+
+        try fixture.configStore.clear()
+        fixture.controller.submitCurrentTranslation()
+
+        #expect(fixture.controller.phase == .unconfigured(.missingConfiguration))
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 1)
+    }
+
+    @Test func liveControllerSubmitAfterServerSwitchUsesNewServerCredentialsAndBaseModel() async throws {
+        let baseModel = CPAModel(id: "gpt-4.1-mini", ownedBy: "server-a-owner")
+        let overrideModel = CPAModel(id: "server-a-override", ownedBy: "override-owner")
+        let fixture = try await makeTranslationControllerFixture(
+            modelOwnedBy: baseModel.ownedBy,
+            availableModels: [baseModel, overrideModel]
+        ) { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        #expect(await fixture.engine.waitForRequestCount(1))
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+
+        fixture.controller.selectModel(overrideModel)
+        #expect(fixture.controller.selectedModelID == overrideModel.id)
+        #expect(await fixture.engine.waitForRequestCount(2))
+
+        let serverB = try CPAServer(baseURL: "https://server-b.translation.example")
+        let serverBModel = CPAModel(id: "server-b-base", ownedBy: "server-b-owner")
+        let serverBConfig = try TranslationSharedConfiguration(
+            server: serverB,
+            modelID: serverBModel.id,
+            modelOwnedBy: serverBModel.ownedBy,
+            availableModels: [serverBModel]
+        )
+        try fixture.configStore.write(serverBConfig)
+        try await fixture.secrets.saveSecret(
+            #"{"v":1,"key":"sk-server-b-0002","manual":false}"#,
+            account: serverBConfig.apiKeyAccount
+        )
+
+        fixture.controller.submitCurrentTranslation()
+        #expect(await fixture.engine.waitForRequestCount(3))
+
+        let requests = await fixture.engine.recordedRequests
+        #expect(requests.count == 3)
+        let serverBRequest = try #require(requests.dropFirst(2).first)
+        let expectedKey = try #require(CPAClientAPIKey("sk-server-b-0002"))
+        #expect(serverBRequest.baseURL == serverBConfig.inferenceBaseURL)
+        #expect(serverBRequest.apiKey == expectedKey)
+        #expect(serverBRequest.modelID == serverBModel.id)
+        #expect(serverBRequest.modelOwnedBy == serverBModel.ownedBy)
+        #expect(fixture.controller.selectedModelID == nil)
+        #expect(fixture.controller.activeModelID == serverBModel.id)
     }
 
     @Test func reportsMissingConfigurationWhenStoreEmpty() async {
@@ -1335,12 +1484,102 @@ private final class RecordingTranslationConfigurationStore: TranslationSharedCon
     }
 }
 
+private actor CompletionProbe {
+    private var marked = false
+
+    func mark() {
+        marked = true
+    }
+
+    func wait(timeout: Duration = .seconds(5)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if marked { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return marked
+    }
+}
+
+private actor GatedChatSecretStore: ChatSecretStore {
+    private var secrets: [String: String] = [:]
+    private var loadGates: [String: TestGate] = [:]
+
+    func setLoadGate(_ gate: TestGate?, for account: String) {
+        loadGates[account] = gate
+    }
+
+
+    func loadSecret(account: String) async throws -> String? {
+        if let gate = loadGates[account] {
+            await gate.enter()
+        }
+        return secrets[account]
+    }
+
+    func saveSecret(_ value: String, account: String) async throws {
+        secrets[account] = value
+    }
+
+    func removeSecret(account: String) async throws {
+        secrets.removeValue(forKey: account)
+    }
+}
+
+private struct InjectedTranslationStoreError: Error, Sendable {}
+
+private final class FailingTranslationConfigStore: TranslationSharedConfigurationStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var configuration: TranslationSharedConfiguration?
+    private var writeFails = false
+    private var clearFails = false
+
+    init(configuration: TranslationSharedConfiguration? = nil) {
+        self.configuration = configuration
+    }
+
+
+    func failWrites() {
+        lock.withLock { writeFails = true }
+    }
+
+    func failClears() {
+        lock.withLock { clearFails = true }
+    }
+
+    func read() -> TranslationSharedConfiguration? {
+        lock.withLock { configuration }
+    }
+
+    func write(_ configuration: TranslationSharedConfiguration) throws {
+        let fails = lock.withLock { writeFails }
+        if fails { throw InjectedTranslationStoreError() }
+        lock.withLock { self.configuration = configuration }
+    }
+
+    func clear() throws {
+        let fails = lock.withLock { clearFails }
+        if fails { throw InjectedTranslationStoreError() }
+        lock.withLock { self.configuration = nil }
+    }
+}
+
 private struct GatedModelCatalog: ChatModelCatalog {
     let gate: TestGate
     let availableModels: [CPAModel]
+    let completion: CompletionProbe?
+
+    init(gate: TestGate, availableModels: [CPAModel], completion: CompletionProbe? = nil) {
+        self.gate = gate
+        self.availableModels = availableModels
+        self.completion = completion
+    }
 
     func models() async throws -> [CPAModel] {
         await gate.enter()
+        if let completion {
+            await completion.mark()
+        }
         return availableModels
     }
 }
@@ -1351,7 +1590,7 @@ private struct TranslationSyncFixture {
     let session: CPAQuotaSession
     let chat: ChatWorkspaceModel
     let configStore: RecordingTranslationConfigurationStore
-    let secrets: MemorySecretStore
+    let secrets: any ChatSecretStore
 }
 
 @Suite("Translation configuration synchronization")
@@ -1366,7 +1605,9 @@ struct TranslationConfigurationSyncTests {
         preexistingModelID: String = "stale-model",
         modelCatalogError: CPAError? = nil,
         modelCatalogGate: TestGate? = nil,
+        modelCatalogCompletion: CompletionProbe? = nil,
         seedClientKey: Bool = true,
+        secretStore: (any ChatSecretStore)? = nil,
         serverAddress: String = "https://translation-sync.example"
     ) async throws -> TranslationSyncFixture {
         let dir = FileManager.default.temporaryDirectory
@@ -1384,7 +1625,12 @@ struct TranslationConfigurationSyncTests {
 
         let persistence = ChatMemoryPersistence()
         try await persistence.saveSettings(settings)
-        let secrets = MemorySecretStore()
+        let secrets: any ChatSecretStore
+        if let secretStore {
+            secrets = secretStore
+        } else {
+            secrets = MemorySecretStore()
+        }
         if seedClientKey {
             try await secrets.saveSecret(
                 #"{"v":1,"key":"test-client-key-0001","manual":true}"#,
@@ -1394,7 +1640,7 @@ struct TranslationConfigurationSyncTests {
 
         let catalog: any ChatModelCatalog
         if let modelCatalogGate {
-            catalog = GatedModelCatalog(gate: modelCatalogGate, availableModels: models)
+            catalog = GatedModelCatalog(gate: modelCatalogGate, availableModels: models, completion: modelCatalogCompletion)
         } else if let modelCatalogError {
             catalog = FakeModelCatalog(result: .failure(modelCatalogError))
         } else {
@@ -1611,11 +1857,13 @@ struct TranslationConfigurationSyncTests {
 
     @Test func coldStartUnbindPreservesValidSameServerSharedConfig() async throws {
         let gate = TestGate()
+        let completion = CompletionProbe()
         let fixture = try await makeConnectedFixture(
             settings: ChatSettings(translationEnabled: true),
             rememberInKeychain: true,
             seedPreexistingConfig: true,
-            modelCatalogGate: gate
+            modelCatalogGate: gate,
+            modelCatalogCompletion: completion
         )
         defer { try? FileManager.default.removeItem(at: fixture.directory) }
 
@@ -1631,7 +1879,8 @@ struct TranslationConfigurationSyncTests {
         #expect(fixture.configStore.read()?.modelID == "stale-model")
 
         await gate.open()
-        try? await Task.sleep(for: .milliseconds(100))
+        #expect(await completion.wait())
+        await Task.yield()
         #expect(fixture.chat.modelListState == .idle)
         #expect(fixture.configStore.read()?.server == fixture.server)
         #expect(fixture.configStore.read()?.modelID == "stale-model")
@@ -1688,6 +1937,78 @@ struct TranslationConfigurationSyncTests {
         }
         #expect(synced)
     }
+
+    @Test func loadedEmptyModelCatalogClearsSameServerSnapshotAndReportsNoUsableModel() async throws {
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let synced = await waitUntil {
+            fixture.chat.modelListState == .loaded
+                && fixture.configStore.read()?.server == fixture.server
+        }
+        #expect(synced)
+
+        fixture.chat.models = []
+        fixture.chat.modelListState = .loaded
+        fixture.session.synchronizeTranslationConfiguration()
+
+        #expect(fixture.configStore.read() == nil)
+        let readiness = fixture.session.systemTranslationReadiness
+        #expect(!readiness.isModelReady)
+        #expect(!readiness.isReady)
+        #expect(!readiness.isSyncFailed)
+        #expect(!readiness.isSyncedForCurrentServer)
+        #expect(readiness.blockingReason == "当前服务器没有可用于系统翻译的模型。")
+    }
+
+    @Test func serverSwitchClearsPreviousSharedConfigBeforeNewCredentialReadCompletes() async throws {
+        let gatedSecrets = GatedChatSecretStore()
+        let fixture = try await makeConnectedFixture(
+            settings: ChatSettings(translationEnabled: true),
+            rememberInKeychain: true,
+            secretStore: gatedSecrets,
+            serverAddress: "https://translation-switch-a.example"
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+
+        let synced = await waitUntil {
+            fixture.configStore.read()?.server == fixture.server
+        }
+        #expect(synced)
+
+        let serverB = try CPAServer(baseURL: "https://translation-switch-b.example")
+        let serverBAccount = ChatSecrets.clientAPIKeyAccount(for: serverB)
+        try await gatedSecrets.saveSecret(
+            #"{"v":1,"key":"sk-server-b-0002","manual":true}"#,
+            account: serverBAccount
+        )
+        let serverBKeyGate = TestGate()
+        await gatedSecrets.setLoadGate(serverBKeyGate, for: serverBAccount)
+
+        await fixture.session.connect(
+            serverAddress: serverB.identifier,
+            managementKeyInput: "fixture-key",
+            rememberInKeychain: true
+        )
+        let loadingServerBCredentials = await waitUntil {
+            fixture.chat.server == serverB && fixture.chat.credentialState == .loading
+        }
+
+        #expect(loadingServerBCredentials)
+        #expect(fixture.session.currentServer == serverB)
+        #expect(fixture.chat.credentialState == .loading)
+        #expect(fixture.configStore.read() == nil)
+
+        await serverBKeyGate.open()
+        let credentialReady = await waitUntil {
+            if case .ready = fixture.chat.credentialState { return true }
+            return false
+        }
+        #expect(credentialReady)
+    }
 }
 
 private struct TranslationReadinessHarness {
@@ -1695,7 +2016,7 @@ private struct TranslationReadinessHarness {
     let server: CPAServer
     let chat: ChatWorkspaceModel
     let session: CPAQuotaSession
-    let configStore: SharedTranslationConfigurationStore
+    let configStore: any TranslationSharedConfigurationStore
 
     @MainActor
     func markReady(modelID: String = "test-model") throws {
@@ -1729,11 +2050,17 @@ private struct TranslationReadinessHarness {
 
 @MainActor
 private func makeTranslationReadinessHarness(
-    savedServerIdentifier: String? = nil
+    savedServerIdentifier: String? = nil,
+    configStore: (any TranslationSharedConfigurationStore)? = nil
 ) throws -> TranslationReadinessHarness {
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("TranslationReadinessTest-\(UUID().uuidString)", isDirectory: true)
-    let store = SharedTranslationConfigurationStore(directoryURL: dir)
+    let store: any TranslationSharedConfigurationStore
+    if let configStore {
+        store = configStore
+    } else {
+        store = SharedTranslationConfigurationStore(directoryURL: dir)
+    }
     let server = try CPAServer(baseURL: "https://translation-readiness.example")
     let chat = ChatWorkspaceModel(
         persistence: ChatMemoryPersistence(),
@@ -1842,6 +2169,73 @@ struct SystemTranslationReadinessTests {
         #expect(!readiness.isReady)
         #expect(readiness.blockingReason == "正在恢复已保存的连接。")
     }
+
+    @Test func failedTranslationConfigWriteRetainsDiskSnapshotAndReportsSyncFailure() async throws {
+        let server = try CPAServer(baseURL: "https://translation-readiness.example")
+        let store = FailingTranslationConfigStore()
+        let harness = try makeTranslationReadinessHarness(
+            savedServerIdentifier: server.identifier,
+            configStore: store
+        )
+        defer { harness.cleanup() }
+        try harness.markReady(modelID: "M1")
+        #expect(store.read()?.modelID == "M1")
+
+        harness.chat.models = [CPAModel(id: "M2", ownedBy: "m2-owner")]
+        harness.chat.modelListState = .loaded
+        store.failWrites()
+        harness.session.synchronizeTranslationConfiguration()
+
+        #expect(harness.session.lastTranslationSyncError == .writeFailed)
+        #expect(store.read()?.modelID == "M1")
+        let readiness = harness.session.systemTranslationReadiness
+        #expect(readiness.isSyncFailed)
+        #expect(!readiness.isSyncedForCurrentServer)
+        #expect(!readiness.isReady)
+        #expect(readiness.syncedModelID == "M1")
+        #expect(readiness.effectiveModelID == "M1")
+        #expect(readiness.blockingReason == "翻译配置写入失败，扩展可能仍在使用旧配置。")
+    }
+
+    @Test func failedTranslationConfigClearRetainsSnapshotAndReportsSyncFailure() async throws {
+        let server = try CPAServer(baseURL: "https://translation-readiness.example")
+        let store = FailingTranslationConfigStore()
+        let harness = try makeTranslationReadinessHarness(
+            savedServerIdentifier: server.identifier,
+            configStore: store
+        )
+        defer { harness.cleanup() }
+        try harness.markReady(modelID: "M1")
+
+        store.failClears()
+        harness.setSystemTranslationEnabled(false)
+
+        #expect(harness.session.lastTranslationSyncError == .clearFailed)
+        #expect(store.read()?.modelID == "M1")
+        let readiness = harness.session.systemTranslationReadiness
+        #expect(!readiness.isEnabled)
+        #expect(readiness.isSyncFailed)
+        #expect(!readiness.isReady)
+        #expect(readiness.blockingReason == "系统翻译共享已关闭，但旧翻译配置清除失败，扩展可能仍在使用旧配置。")
+    }
+
+    @Test func failedModelCatalogDefaultInstructionRewriteKeepsExistingSyncedModel() async throws {
+        let server = try CPAServer(baseURL: "https://translation-readiness.example")
+        let harness = try makeTranslationReadinessHarness(savedServerIdentifier: server.identifier)
+        defer { harness.cleanup() }
+        try harness.markReady(modelID: "M1")
+
+        harness.chat.modelListState = .failed(.network)
+        var updatedSettings = harness.chat.settings
+        updatedSettings.translationDefaultInstruction = "保留产品名为原文"
+        harness.chat.settings = updatedSettings
+
+        let snapshot = try #require(harness.configStore.read())
+        #expect(snapshot.server == harness.server)
+        #expect(snapshot.modelID == "M1")
+        #expect(snapshot.defaultInstruction == "保留产品名为原文")
+        #expect(harness.session.lastTranslationSyncError == nil)
+    }
 }
 
 @Suite("Per-server translation model selection")
@@ -1892,5 +2286,21 @@ struct TranslationModelSelectionTests {
         #expect(chat.configuredTranslationModelID == "other-model")
         #expect(!chat.isCustomTranslationModelUnavailable)
         #expect(chat.resolvedTranslationModel?.id == "other-model")
+    }
+
+    @Test func clearingServerSpecificTranslationModelKeepsLegacyGlobalFallbackAfterCodableRoundTrip() throws {
+        var settings = ChatSettings(translationModelID: "legacy-model")
+        settings.setTranslationModelID(nil, for: "server-a")
+
+        #expect(settings.configuredTranslationModelID(for: "server-a") == nil)
+        #expect(settings.configuredTranslationModelID(for: "server-b") == "legacy-model")
+        #expect(settings.translationFollowsDefaultServers == ["server-a"])
+
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(ChatSettings.self, from: encoded)
+        #expect(decoded.configuredTranslationModelID(for: "server-a") == nil)
+        #expect(decoded.configuredTranslationModelID(for: "server-b") == "legacy-model")
+        #expect(decoded.translationModelID == "legacy-model")
+        #expect(decoded.translationFollowsDefaultServers == ["server-a"])
     }
 }

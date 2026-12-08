@@ -41,6 +41,19 @@ struct TranslationInputParserTests {
         #expect(parsed.customDirective == "改写得更礼貌")
     }
 
+    @Test(arguments: ["\n", "\r\n", "\r", "\u{2028}"])
+    func commentBeforeLastLineNeverBecomesAnInstruction(newline: String) {
+        let source = "let x = 1 // counter\(newline)print(x)"
+        #expect(TranslationInputParser.parse(source) == ParsedTranslationInput(sourceText: source, customDirective: nil))
+        let withDirective = TranslationInputParser.parse(source + "\(newline)\t// explain")
+        #expect(withDirective == ParsedTranslationInput(sourceText: source, customDirective: "explain"))
+    }
+
+    @Test func emptyFinalLineDoesNotExposePreviousComment() {
+        let parsed = TranslationInputParser.parse("let x = 1 // counter\n")
+        #expect(parsed == ParsedTranslationInput(sourceText: "let x = 1 // counter", customDirective: nil))
+    }
+
     @Test func emptyDirectiveTreatedAsNil() {
         let parsed = TranslationInputParser.parse("hello //   ")
         #expect(parsed.sourceText == "hello")

@@ -1,7 +1,9 @@
 import Foundation
 import Testing
-import CPAQuotaKit
+@testable import CPAQuotaKit
+import CPAQuotaChat
 import CPAQuotaTranslation
+@testable import CPAQuotaUI
 
 @Suite("Shared translation configuration store")
 struct TranslationSharedConfigTests {
@@ -365,5 +367,188 @@ struct TranslationSharedConfigTests {
         #expect(preferences.selectedModelID == nil)
         #expect(preferences.selectedModelServerID == nil)
         #expect(preferences.baseConfigModelID == nil)
+    }
+
+    @Test func extractAppIdentifierPrefixRejectsAppGroupIdentifiers() {
+        for rejected in [
+            "group.icu.nahida.cpaquota",
+            "GROUP.icu.nahida.cpaquota",
+            " Group.icu.nahida.cpaquota.shared "
+        ] {
+            #expect(CPAQuotaSharedStorage.extractAppIdentifierPrefix(fromAccessGroup: rejected) == nil)
+        }
+        #expect(
+            CPAQuotaSharedStorage.extractAppIdentifierPrefix(
+                fromAccessGroup: "TEAM12345.icu.nahida.cpaquota.shared"
+            ) == "TEAM12345."
+        )
+    }
+
+    @Test func runtimePrefixCacheProbesOnceAfterSuccess() {
+        let probe = ScriptedKeychainProbe([.added(accessGroup: "TEAM12345.icu.nahida.cpaquota")])
+        let cache = CPAQuotaSharedStorage.RuntimeAppIdentifierPrefixCache { probe.next() }
+
+        #expect(cache.state == .unresolved)
+        #expect(cache.resolve() == "TEAM12345.")
+        #expect(cache.resolve() == "TEAM12345.")
+        #expect(cache.state == .resolved("TEAM12345."))
+        #expect(probe.callCount == 1)
+    }
+
+    @Test func runtimePrefixCacheRetriesAfterTransientFailure() {
+        let probe = ScriptedKeychainProbe([
+            .transientFailure,
+            .transientFailure,
+            .added(accessGroup: "TEAM12345.icu.nahida.cpaquota.shared")
+        ])
+        let cache = CPAQuotaSharedStorage.RuntimeAppIdentifierPrefixCache { probe.next() }
+
+        #expect(cache.resolve() == nil)
+        #expect(cache.state == .unresolved)
+        #expect(cache.resolve() == nil)
+        #expect(cache.state == .unresolved)
+        #expect(cache.resolve() == "TEAM12345.")
+        #expect(cache.state == .resolved("TEAM12345."))
+        #expect(cache.resolve() == "TEAM12345.")
+        #expect(probe.callCount == 3)
+    }
+
+    @Test func runtimePrefixCacheCachesDefinitiveFailuresUntilReset() {
+        let definitiveFailures: [CPAQuotaSharedStorage.RuntimeKeychainProbeResult] = [
+            .unavailable,
+            .added(accessGroup: "group.icu.nahida.cpaquota"),
+            .added(accessGroup: nil)
+        ]
+        for failure in definitiveFailures {
+            let probe = ScriptedKeychainProbe([failure, .added(accessGroup: "TEAM12345.icu.nahida.cpaquota")])
+            let cache = CPAQuotaSharedStorage.RuntimeAppIdentifierPrefixCache { probe.next() }
+
+            #expect(cache.resolve() == nil)
+            #expect(cache.state == .unavailable)
+            #expect(cache.resolve() == nil)
+            #expect(probe.callCount == 1)
+
+            cache.reset()
+            #expect(cache.state == .unresolved)
+            #expect(cache.resolve() == "TEAM12345.")
+            #expect(probe.callCount == 2)
+        }
+    }
+
+    @Test func sanitizesOwnedByAndStaysWithinEncodedCeiling() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationOwnedByTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let blankOwner = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "gpt-4.1-mini",
+            modelOwnedBy: "  \n",
+            availableModels: [CPAModel(id: "model-a", ownedBy: " owner-a \t")]
+        )
+        #expect(blankOwner.modelOwnedBy == nil)
+        #expect(blankOwner.availableModels == [CPAModel(id: "model-a", ownedBy: "owner-a")])
+
+        let asciiOwner = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "gpt-4.1-mini",
+            modelOwnedBy: String(repeating: "o", count: 500)
+        )
+        #expect(asciiOwner.modelOwnedBy == String(repeating: "o", count: TranslationSharedConfiguration.maximumOwnedByBytes))
+
+        // Three UTF-8 bytes per character: truncation must stop on a character boundary.
+        let oversizedOwner = String(repeating: "译", count: TranslationSharedConfiguration.maximumEncodedBytes)
+        let degraded = try TranslationSharedConfiguration(
+            server: server,
+            modelID: "gpt-4.1-mini",
+            modelOwnedBy: oversizedOwner,
+            availableModels: [CPAModel(id: "model-a", ownedBy: oversizedOwner)],
+            updatedAt: Date(timeIntervalSince1970: 1_760_000_000)
+        )
+        let owner = try #require(degraded.modelOwnedBy)
+        #expect(owner.utf8.count <= TranslationSharedConfiguration.maximumOwnedByBytes)
+        #expect(owner == String(repeating: "译", count: TranslationSharedConfiguration.maximumOwnedByBytes / 3))
+        #expect(degraded.availableModels.first?.ownedBy == owner)
+
+        let store = SharedTranslationConfigurationStore(directoryURL: dir)
+        try store.write(degraded)
+        #expect(store.read() == degraded)
+    }
+
+    @Test func translationFollowsDefaultIsScopedToOneServer() throws {
+        var settings = ChatSettings()
+        settings.setTranslationModelID("legacy-model", for: nil)
+        settings.setTranslationModelID("model-a", for: "server-a")
+
+        settings.setTranslationModelID(nil, for: "server-a")
+        #expect(settings.configuredTranslationModelID(for: "server-a") == nil)
+        #expect(settings.configuredTranslationModelID(for: "server-b") == "legacy-model")
+        #expect(settings.translationModelID == "legacy-model")
+        #expect(settings.translationModelIDsByServer == nil)
+        #expect(settings.translationFollowsDefaultServers == ["server-a"])
+
+        settings.setTranslationModelID("model-a2", for: "server-a")
+        #expect(settings.configuredTranslationModelID(for: "server-a") == "model-a2")
+        #expect(settings.translationFollowsDefaultServers == nil)
+
+        var withoutLegacy = ChatSettings()
+        withoutLegacy.setTranslationModelID("model-c", for: "server-c")
+        withoutLegacy.setTranslationModelID(nil, for: "server-c")
+        #expect(withoutLegacy.configuredTranslationModelID(for: "server-c") == nil)
+        #expect(withoutLegacy.translationFollowsDefaultServers == nil)
+
+        let decoded = try JSONDecoder().decode(ChatSettings.self, from: JSONEncoder().encode(settings))
+        #expect(decoded == settings)
+        let legacyJSON = #"{"globalInstructions":"","isMemoryEnabled":true,"notifiesOnBackgroundCompletion":true,"generatesTitles":true,"translationModelID":"legacy-model"}"#
+        let legacy = try JSONDecoder().decode(ChatSettings.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.translationFollowsDefaultServers == nil)
+        #expect(legacy.configuredTranslationModelID(for: "server-a") == "legacy-model")
+    }
+
+    @Test func translationCandidateModelsDropNonTextModelsButKeepSelection() {
+        let models = [
+            CPAModel(id: "gpt-4.1-mini"),
+            CPAModel(id: "text-embedding-3-large"),
+            CPAModel(id: "whisper-1"),
+            CPAModel(id: "gpt-4o-mini-TTS"),
+            CPAModel(id: "dall-e-3"),
+            CPAModel(id: "omni-moderation-latest"),
+            CPAModel(id: "bge-reranker-v2"),
+            CPAModel(id: "gpt-4o-audio-preview"),
+            CPAModel(id: "imagen-3.0-generate-002"),
+            CPAModel(id: "sora-2"),
+            CPAModel(id: "claude-sonnet-4")
+        ]
+
+        #expect(
+            CPAQuotaSession.translationCandidateModels(models, keeping: "gpt-4.1-mini").map(\.id)
+                == ["gpt-4.1-mini", "claude-sonnet-4"]
+        )
+        #expect(
+            CPAQuotaSession.translationCandidateModels(models, keeping: "whisper-1").map(\.id)
+                == ["gpt-4.1-mini", "whisper-1", "claude-sonnet-4"]
+        )
+    }
+}
+
+private final class ScriptedKeychainProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: [CPAQuotaSharedStorage.RuntimeKeychainProbeResult]
+    private var calls = 0
+
+    init(_ results: [CPAQuotaSharedStorage.RuntimeKeychainProbeResult]) {
+        remaining = results
+    }
+
+    var callCount: Int {
+        lock.withLock { calls }
+    }
+
+    func next() -> CPAQuotaSharedStorage.RuntimeKeychainProbeResult {
+        lock.withLock {
+            calls += 1
+            return remaining.isEmpty ? .unavailable : remaining.removeFirst()
+        }
     }
 }

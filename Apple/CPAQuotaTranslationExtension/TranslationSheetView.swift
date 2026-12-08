@@ -52,7 +52,7 @@ private final class TranslationSpeechController {
         }
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
-            ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
+            ?? AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
         isSpeaking = true
         synthesizer.speak(utterance)
     }
@@ -212,33 +212,34 @@ struct TranslationSheetView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .tint(palette.actionTint)
+        .preferredColorScheme(colorSchemeOverride(for: controller.configuration?.themeMode))
         .task(id: initialInputText) {
             stopSpeech()
             isSourceExpanded = false
             userScrolledUp = false
             openURLFallbackVisible = false
-            if initialInputText == hydratedInputText {
+            let text = initialInputText
+            if text == hydratedInputText {
                 await controller.startHydratedTranslation()
             } else {
-                await controller.loadAndStart(initialText: initialInputText)
-                guard !Task.isCancelled else { return }
-                hydratedInputText = initialInputText
+                hydratedInputText = text
+                await controller.loadAndStart(initialText: text)
             }
         }
         .onChange(of: controller.phase) { oldPhase, newPhase in
             handlePhaseTransition(from: oldPhase, to: newPhase)
         }
         .onChange(of: controller.sourceLanguage) { _, _ in
-            stopSpeech()
+            handleTranslationSettingChange()
         }
         .onChange(of: controller.targetLanguage) { _, _ in
-            stopSpeech()
+            handleTranslationSettingChange()
         }
         .onChange(of: controller.styleMode) { _, _ in
-            stopSpeech()
+            handleTranslationSettingChange()
         }
         .onChange(of: controller.activeModelID) { _, _ in
-            stopSpeech()
+            handleTranslationSettingChange()
         }
         .onDisappear {
             controller.stopStreaming()
@@ -308,11 +309,29 @@ struct TranslationSheetView: View {
             Spacer(minLength: 6)
 
             styleModeMenu
+
+            closeButton
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 2)
+        .padding(.leading, 16)
+        .padding(.trailing, 6)
         .disabled(controller.isEditingInput)
         .opacity(controller.isEditingInput ? 0.4 : 1)
+    }
+
+    private var closeButton: some View {
+        Button {
+            closeSheet()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .background(translationInsetFill, in: Circle())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("关闭")
     }
 
     private var sourceLanguageMenu: some View {
@@ -486,8 +505,11 @@ struct TranslationSheetView: View {
                 .padding(.bottom, 12)
             }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 6).onChanged { _ in
-                    if controller.isStreaming {
+                DragGesture(minimumDistance: 6).onChanged { value in
+                    let translation = value.translation
+                    if controller.isStreaming,
+                       translation.height > 8,
+                       abs(translation.height) > abs(translation.width) {
                         userScrolledUp = true
                     }
                 }
@@ -499,14 +521,6 @@ struct TranslationSheetView: View {
                     return
                 }
                 scrollToResultBottom(proxy)
-            }
-            .onChange(of: controller.phase) { oldPhase, newPhase in
-                if case .streaming = oldPhase,
-                   case .completed(let finalText) = newPhase,
-                   !userScrolledUp,
-                   finalText.count > Self.autoScrollThreshold {
-                    scrollToResultTop(proxy)
-                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if controller.isStreaming && userScrolledUp {
@@ -842,7 +856,7 @@ struct TranslationSheetView: View {
                     }
                 }
 
-                if let previewDirective = controller.parsedEditedDraft.customDirective {
+                if let previewDirective = controller.previewedEditedDirective {
                     HStack(spacing: 5) {
                         Image(systemName: "sparkle")
                             .font(.caption2.weight(.medium))
@@ -966,6 +980,17 @@ struct TranslationSheetView: View {
                 }
                 .modifier(TranslationProminentButtonModifier())
 
+                Button {
+                    closeSheet()
+                } label: {
+                    Text("关闭")
+                        .frame(minWidth: 88, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("关闭")
+
                 if openURLFallbackVisible {
                     Text("当前应用无法直接跳转。请手动打开 CPA Quota，前往「AI 对话 › 对话设置 › 系统翻译」查看并完成配置。")
                         .font(.footnote)
@@ -1034,22 +1059,37 @@ struct TranslationSheetView: View {
         #endif
     }
 
+    private func closeSheet() {
+        isSourceFocused = false
+        stopSpeech()
+        controller.stopStreaming()
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        context.finish(translation: nil)
+    }
+
+    private func handleTranslationSettingChange() {
+        stopSpeech()
+        userScrolledUp = false
+    }
+
+    private func colorSchemeOverride(for themeMode: String?) -> ColorScheme? {
+        switch themeMode {
+        case "dark":
+            return .dark
+        case "light":
+            return .light
+        default:
+            return nil
+        }
+    }
+
     private func scrollToResultBottom(_ proxy: ScrollViewProxy) {
         if reduceMotion {
             proxy.scrollTo(Self.resultBottomAnchor, anchor: .bottom)
         } else {
             withAnimation(.easeOut(duration: 0.14)) {
                 proxy.scrollTo(Self.resultBottomAnchor, anchor: .bottom)
-            }
-        }
-    }
-
-    private func scrollToResultTop(_ proxy: ScrollViewProxy) {
-        if reduceMotion {
-            proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
-        } else {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo(Self.resultTopAnchor, anchor: .top)
             }
         }
     }
@@ -1153,6 +1193,8 @@ struct TranslationSheetView: View {
             return "网络连接失败，请检查网络后重试。"
         case .streamInterrupted:
             return "传输中断，已保留已生成的内容。请点按重试。"
+        case .truncated:
+            return "译文因长度或内容策略提前截断，可复制部分译文，不支持直接替换原文，请重试或分段翻译。"
         case .invalidResponse:
             return "模型未返回有效译文，请重试或切换其他翻译模型。"
         case .cancelled:

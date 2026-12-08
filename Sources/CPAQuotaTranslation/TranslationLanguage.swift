@@ -420,8 +420,8 @@ public enum TranslationLanguageSwap {
             case .language(let targetLanguage):
                 return (source: .language(targetLanguage), target: .language(sourceLanguage))
             case .smartZhEn:
-                if sourceLanguage == .zhHans {
-                    return (source: .language(.en), target: .language(.zhHans))
+                if sourceLanguage == .zhHans || sourceLanguage == .zhHant {
+                    return (source: .language(.en), target: .language(sourceLanguage))
                 }
                 return (source: .language(.zhHans), target: .language(sourceLanguage))
             }
