@@ -1449,6 +1449,281 @@ struct TranslationSessionControllerTests {
         await controller.loadAndStart(initialText: "hello")
         #expect(controller.phase == .unconfigured(.missingConfiguration))
     }
+
+    @Test func editingLeadingCommentSystemSelectionKeepsVerbatimDraftSendable() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "// TODO: fix bug")
+        #expect(await fixture.engine.waitForRequestCount(1))
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "// TODO: fix bugs"
+        #expect(fixture.controller.previewedEditedDirective == nil)
+        #expect(fixture.controller.hasSendableEditedDraft)
+        #expect(fixture.controller.parsedEditedDraft.sourceText == "// TODO: fix bugs")
+
+        fixture.controller.applyEditsAndTranslate()
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+        #expect(fixture.controller.activeDirective == nil)
+
+        #expect(await fixture.engine.waitForRequestCount(2))
+        let requests = await fixture.engine.recordedRequests
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("// TODO: fix bugs"))
+        #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+    }
+
+    @Test func deletingTrailingLinesBeforeCodeCommentDoesNotPromoteComment() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "let x = 1 // counter\nnext line")
+        #expect(await fixture.engine.waitForRequestCount(1))
+
+        fixture.controller.beginEditing()
+        fixture.controller.sourceText = "let x = 1 // counter"
+        #expect(fixture.controller.previewedEditedDirective == nil)
+        #expect(fixture.controller.hasSendableEditedDraft)
+
+        fixture.controller.applyEditsAndTranslate()
+        #expect(!fixture.controller.usesManualDirectiveParsing)
+        #expect(await fixture.engine.waitForRequestCount(2))
+        let requests = await fixture.engine.recordedRequests
+        let secondRequest = try #require(requests.dropFirst().first)
+        #expect(secondRequest.prompt.contains("let x = 1 // counter"))
+        #expect(!secondRequest.prompt.contains("<custom_instruction>"))
+    }
+
+    @Test func clearDraftDirectiveStripsInlineDirectiveWithoutSendingRequestAndProtectsExposedComment() async throws {
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            .completing(["translated"])
+        }
+        defer { fixture.cleanup() }
+
+        let controller = TranslationSessionController(
+            configStore: fixture.configStore,
+            preferencesStore: fixture.preferencesStore,
+            secrets: fixture.secrets,
+            engine: fixture.engine,
+            initialText: "",
+            allowsInlineDirectives: true
+        )
+        controller.sourceText = "let x = 1 // counter // 翻译成日文"
+        #expect(controller.phase == .idle)
+        #expect(controller.previewedEditedDirective == "翻译成日文")
+
+        controller.clearDraftDirective()
+        #expect(controller.sourceText == "let x = 1 // counter")
+        #expect(controller.previewedEditedDirective == nil)
+        #expect(controller.phase == .idle)
+        #expect(await fixture.engine.recordedRequests.isEmpty)
+
+        // Submitting the protected literal must not re-parse `// counter`.
+        controller.submitManualDraft()
+        #expect(await fixture.engine.waitForRequestCount(1))
+        let firstCompleted = await waitUntil {
+            if case .completed = controller.phase { return true }
+            return false
+        }
+        #expect(firstCompleted)
+        let firstRequest = try #require(await fixture.engine.recordedRequests.first)
+        #expect(firstRequest.prompt.contains("let x = 1 // counter"))
+        #expect(!firstRequest.prompt.contains("<custom_instruction>"))
+
+        // Appending a new trailing directive after protection restores preview and clearing.
+        controller.sourceText = "let x = 1 // counter // 润色"
+        #expect(controller.previewedEditedDirective == "润色")
+        controller.clearDraftDirective()
+        #expect(controller.sourceText == "let x = 1 // counter")
+        #expect(controller.previewedEditedDirective == nil)
+        #expect(await fixture.engine.recordedRequests.count == 1)
+    }
+
+    @Test func leadingWhitespaceBeforeReasoningDoesNotHideThinkingIndicator() async throws {
+        let gate = TestGate()
+        let events: [TranslationStreamEvent] = [
+            .text("\n"),
+            .reasoning("正在思考"),
+            .text("译文")
+        ]
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: events,
+                terminal: .finish,
+                gateAfterEventCount: 2,
+                gate: gate
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let thinkingOnly = await waitUntil { fixture.controller.isThinkingOnly }
+        #expect(thinkingOnly)
+        #expect(fixture.controller.currentResultText.isEmpty)
+        #expect(!fixture.controller.canCopy)
+        #expect(fixture.controller.isStreaming)
+
+        await gate.open()
+        let completed = await waitUntil {
+            if case .completed = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(completed)
+        #expect(fixture.controller.phase == .completed(finalText: "译文"))
+        #expect(!fixture.controller.isThinkingOnly)
+    }
+
+    @Test func visibleOutputExceeding512KiBBufferTruncatesSafelyOnScalarBoundaryAndCancelsStream() async throws {
+        // Each "汉" is 3 UTF-8 bytes; 174_763 copies = 524_289 bytes (1 byte over 524_288).
+        let hugeText = String(repeating: "汉", count: 174_763)
+        let fixture = try await makeTranslationControllerFixture { _, _ in
+            TranslationStreamPlan(
+                events: [.text(hugeText), .text("more")],
+                terminal: .hold
+            )
+        }
+        defer { fixture.cleanup() }
+
+        await fixture.controller.loadAndStart(initialText: "hello")
+        let truncated = await waitUntil {
+            if case .failed(.truncated, _) = fixture.controller.phase { return true }
+            return false
+        }
+        #expect(truncated)
+        guard case .failed(.truncated, let partialText) = fixture.controller.phase else {
+            Issue.record("Expected truncated failure, got \(fixture.controller.phase)")
+            return
+        }
+        #expect(partialText.utf8.count == 524_286)
+        #expect(partialText.allSatisfy { $0 == "汉" })
+        #expect(fixture.controller.canCopy)
+        #expect(!fixture.controller.canReplace)
+    }
+
+    @Test func openingEditorDuringSlowKeychainLookupSubmitsOriginalSelectionNotUnacceptedDraft() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationSlowKeyEdit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SharedTranslationConfigurationStore(directoryURL: dir)
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
+        try store.write(config)
+
+        let loadStarted = CompletionProbe()
+        let keyGate = TestGate()
+        let slowSecrets = SlowKeyTranslationSecretStore(
+            secret: #"{"v":1,"key":"sk-test-0001","manual":false}"#,
+            loadStarted: loadStarted,
+            gate: keyGate
+        )
+        let engine = StubTranslationEngine { _, _ in .completing(["你好"]) }
+        let controller = TranslationSessionController(
+            configStore: store,
+            preferencesStore: MemoryTranslationPreferencesStore(),
+            secrets: slowSecrets,
+            engine: engine,
+            initialText: "original selection"
+        )
+
+        let startTask = Task { await controller.startHydratedTranslation() }
+        #expect(await loadStarted.wait())
+
+        controller.beginEditing()
+        controller.sourceText = "unaccepted draft"
+        await keyGate.open()
+        await startTask.value
+
+        #expect(await engine.waitForRequestCount(1))
+        let firstRequest = try #require(await engine.recordedRequests.first)
+        #expect(firstRequest.prompt.contains("original selection"))
+        #expect(!firstRequest.prompt.contains("unaccepted draft"))
+        #expect(controller.isEditingInput)
+    }
+
+    @Test func deallocatingControllerCancelsInFlightStreamTask() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TranslationDeinitCancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SharedTranslationConfigurationStore(directoryURL: dir)
+        let server = try CPAServer(baseURL: "https://cpa.example.com")
+        let config = try TranslationSharedConfiguration(server: server, modelID: "gpt-4.1-mini")
+        try store.write(config)
+
+        let secrets = MemorySecretStore()
+        try await secrets.saveSecret(
+            #"{"v":1,"key":"sk-test-0001","manual":false}"#,
+            account: config.apiKeyAccount
+        )
+        let started = CompletionProbe()
+        let cancelled = CompletionProbe()
+        let engine = CancelTrackingTranslationEngine(started: started, cancelled: cancelled)
+
+        var controller: TranslationSessionController? = TranslationSessionController(
+            configStore: store,
+            preferencesStore: MemoryTranslationPreferencesStore(),
+            secrets: secrets,
+            engine: engine,
+            initialText: "hello"
+        )
+        await controller?.startHydratedTranslation()
+        #expect(await started.wait())
+
+        controller = nil
+        #expect(await cancelled.wait())
+    }
+}
+
+private actor SlowKeyTranslationSecretStore: ChatSecretStore {
+    private let secret: String
+    private let loadStarted: CompletionProbe
+    private let gate: TestGate
+
+    init(secret: String, loadStarted: CompletionProbe, gate: TestGate) {
+        self.secret = secret
+        self.loadStarted = loadStarted
+        self.gate = gate
+    }
+
+    func loadSecret(account: String) async throws -> String? {
+        await loadStarted.mark()
+        await gate.enter()
+        return secret
+    }
+
+    func saveSecret(_ value: String, account: String) async throws {}
+    func removeSecret(account: String) async throws {}
+}
+
+private struct CancelTrackingTranslationEngine: TranslationEngine {
+    let started: CompletionProbe
+    let cancelled: CompletionProbe
+
+    func stream(_ request: TranslationRequest) -> AsyncThrowingStream<TranslationStreamEvent, any Error> {
+        let started = self.started
+        let cancelled = self.cancelled
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                await started.mark()
+                do {
+                    try await Task.sleep(for: .seconds(30))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in
+                task.cancel()
+                Task { await cancelled.mark() }
+            }
+        }
+    }
 }
 
 private final class RecordingTranslationConfigurationStore: TranslationSharedConfigurationStore, @unchecked Sendable {
@@ -2217,6 +2492,33 @@ struct SystemTranslationReadinessTests {
         #expect(readiness.isSyncFailed)
         #expect(!readiness.isReady)
         #expect(readiness.blockingReason == "系统翻译共享已关闭，但旧翻译配置清除失败，扩展可能仍在使用旧配置。")
+    }
+
+    @Test func reenablingSharingAfterFailedClearWithFailedModelCatalogClearsStaleSyncError() async throws {
+        let server = try CPAServer(baseURL: "https://translation-readiness.example")
+        let store = FailingTranslationConfigStore()
+        let harness = try makeTranslationReadinessHarness(
+            savedServerIdentifier: server.identifier,
+            configStore: store
+        )
+        defer { harness.cleanup() }
+        try harness.markReady(modelID: "M1")
+
+        harness.chat.models = []
+        harness.chat.modelListState = .failed(.network)
+        store.failClears()
+        harness.setSystemTranslationEnabled(false)
+        #expect(harness.session.lastTranslationSyncError == .clearFailed)
+        #expect(harness.session.systemTranslationReadiness.isSyncFailed)
+
+        harness.setSystemTranslationEnabled(true)
+        #expect(harness.session.lastTranslationSyncError == nil)
+        let readiness = harness.session.systemTranslationReadiness
+        #expect(readiness.isEnabled)
+        #expect(!readiness.isSyncFailed)
+        #expect(readiness.isSyncedForCurrentServer)
+        #expect(readiness.isReady)
+        #expect(readiness.blockingReason == nil)
     }
 
     @Test func failedModelCatalogDefaultInstructionRewriteKeepsExistingSyncedModel() async throws {

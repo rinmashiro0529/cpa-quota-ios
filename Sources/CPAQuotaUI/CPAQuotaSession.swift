@@ -788,7 +788,12 @@ public final class CPAQuotaSession {
             // While the catalog is unknown, keep the same-server model but carry
             // over default instruction and theme changes.
             guard existing.defaultInstruction != defaultInstruction
-                    || existing.themeMode != themeMode.rawValue else { return }
+                    || existing.themeMode != themeMode.rawValue else {
+                if lastTranslationSyncError == .clearFailed {
+                    recordTranslationSync(nil)
+                }
+                return
+            }
             writeTranslationConfiguration(
                 server: server,
                 modelID: existing.modelID,

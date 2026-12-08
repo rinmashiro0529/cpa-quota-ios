@@ -778,4 +778,179 @@ struct URLSessionTranslationEngineTests {
         #expect(snapshot.called)
         #expect(snapshot.redirected == nil)
     }
+
+    @Test func claude3And35ModelsUseGenerationSpecificDefaultMaxTokens() async throws {
+        let anthropicSSE = """
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        let cases: [(modelID: String, expectedMaxTokens: Int)] = [
+            ("claude-3-5-haiku-20241022", 8_192),
+            ("anthropic/claude-3.5-sonnet", 8_192),
+            ("claude-3-haiku-20240307", 4_096),
+            ("claude-3-opus-20240229", 4_096),
+            ("claude-3-7-sonnet-20250219", 16_384)
+        ]
+
+        for testCase in cases {
+            let transport = ScriptedTranslationTransport(responses: [
+                TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
+            ])
+            let observed = await collectTranslationEvents(
+                URLSessionTranslationEngine(transport: transport)
+                    .stream(try makeTranslationEngineRequest(modelID: testCase.modelID))
+            )
+            #expect(observed.failure == nil)
+            #expect(observed.events == [.text("你好")])
+            let request = try #require(transport.requests.first)
+            let body = try translationRequestJSONObject(request)
+            #expect(body["max_tokens"] as? Int == testCase.expectedMaxTokens)
+        }
+    }
+
+    @Test func anthropicMaxTokensCeilingErrorRetriesOnceWithLowerLimit() async throws {
+        let anthropicSSE = """
+        data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}
+
+        data: {"type":"message_stop"}
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(
+                statusCode: 400,
+                body: #"{"error":{"type":"invalid_request_error","message":"max_tokens: 16384 > 8192, which is the maximum allowed number of output tokens"}}"#
+            ),
+            TranslationTransportResponse(statusCode: 200, body: anthropicSSE)
+        ])
+        let observed = await collectTranslationEvents(
+            URLSessionTranslationEngine(transport: transport)
+                .stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4"))
+        )
+
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.text("你好")])
+        #expect(transport.requests.compactMap(\.url?.path) == ["/v1/messages", "/v1/messages"])
+        let firstBody = try translationRequestJSONObject(try #require(transport.requests.first))
+        let secondBody = try translationRequestJSONObject(try #require(transport.requests.last))
+        #expect(firstBody["max_tokens"] as? Int == 16_384)
+        #expect(secondBody["max_tokens"] as? Int == 8_192)
+    }
+
+    @Test func prematureEOFFlushesPendingOpeningTagPrefixWithoutLeakingInsideThink() throws {
+        var visibleEvents: [TranslationStreamEvent] = []
+        var visibleDecoder = TranslationEventDecoder(anthropic: false) { visibleEvents.append($0) }
+        try visibleDecoder.consume(Data("data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n".utf8))
+        #expect(throws: TranslationFailure.streamInterrupted) {
+            try visibleDecoder.finish()
+        }
+        #expect(visibleEvents == [.text("<thi")])
+
+        var thinkEvents: [TranslationStreamEvent] = []
+        var thinkDecoder = TranslationEventDecoder(anthropic: false) { thinkEvents.append($0) }
+        try thinkDecoder.consume(Data("data: {\"choices\":[{\"delta\":{\"content\":\"<think>secret</thi\"}}]}\n\n".utf8))
+        #expect(throws: TranslationFailure.streamInterrupted) {
+            try thinkDecoder.finish()
+        }
+        let leakedText = thinkEvents.compactMap { event -> String? in
+            if case .text(let value) = event { return value }
+            return nil
+        }
+        #expect(leakedText.isEmpty)
+    }
+
+    @Test func openAIDoneMarkerToleratesSurroundingHorizontalWhitespace() throws {
+        let sse = """
+        data: {"choices":[{"delta":{"content":"你好"}}]}
+
+        data:   [DONE]  \t
+
+        """
+        var events: [TranslationStreamEvent] = []
+        var decoder = TranslationEventDecoder(anthropic: false) { events.append($0) }
+        try decoder.consume(Data(sse.utf8))
+        try decoder.finish()
+        #expect(events == [.text("你好")])
+        #expect(decoder.done)
+    }
+
+    @Test func inlineJSONErrorEventsMapToTranslationFailureCases() throws {
+        let cases: [(json: String, expected: TranslationFailure)] = [
+            (#"{"error":{"type":"authentication_error"}}"#, .unauthorized(statusCode: 401)),
+            (#"{"error":{"type":"permission_error"}}"#, .forbidden(statusCode: 403)),
+            (#"{"error":{"code":"model_not_found"}}"#, .modelUnavailable(statusCode: 404)),
+            (#"{"error":{"type":"rate_limit_error"}}"#, .rateLimited(retryAfter: nil)),
+            (#"{"error":{"type":"overloaded_error"}}"#, .upstream(statusCode: 529)),
+            (#"{"error":{"status":503}}"#, .upstream(statusCode: 503))
+        ]
+        for testCase in cases {
+            var decoder = TranslationEventDecoder(anthropic: false) { _ in }
+            #expect(throws: testCase.expected) {
+                try decoder.consume(Data("data: \(testCase.json)\n\n".utf8))
+            }
+        }
+    }
+
+    @Test func sseLineExceedingOneMiBThrowsTruncated() throws {
+        var decoder = TranslationEventDecoder(anthropic: false) { _ in }
+        let oversized = Data(repeating: UInt8(ascii: "a"), count: 1_048_577)
+        #expect(throws: TranslationFailure.truncated) {
+            try decoder.consume(oversized)
+        }
+    }
+
+    @Test func oversized400ErrorBodyTruncatesDetailInsteadOfThrowingTruncated() async throws {
+        let oversizedPrefix = "Use /v1/chat/completions instead of /v1/messages "
+        let oversizedBody = oversizedPrefix + String(repeating: "x", count: 2_200_000)
+        let openAISSE = """
+        data: {"choices":[{"delta":{"content":"你好"}}]}
+
+        data: [DONE]
+
+        """
+        let transport = ScriptedTranslationTransport(responses: [
+            TranslationTransportResponse(statusCode: 400, body: oversizedBody),
+            TranslationTransportResponse(statusCode: 200, body: openAISSE)
+        ])
+        let observed = await collectTranslationEvents(
+            URLSessionTranslationEngine(transport: transport)
+                .stream(try makeTranslationEngineRequest(modelID: "claude-sonnet-4"))
+        )
+        #expect(observed.failure == nil)
+        #expect(observed.events == [.text("你好")])
+        #expect(transport.requests.compactMap(\.url?.path) == ["/v1/messages", "/v1/chat/completions"])
+    }
+
+    @Test func redirectRefusingDelegateEnforcesRawBodyBudgetAndCancelsTask() async throws {
+        let (events, continuation) = AsyncThrowingStream<TranslationHTTPEvent, any Error>.makeStream()
+        let delegate = RedirectRefusingDelegate(continuation)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let url = try #require(URL(string: "https://cpa.example.com/v1/chat/completions"))
+        let task = session.dataTask(with: url)
+        let response = try #require(
+            HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)
+        )
+        delegate.urlSession(session, dataTask: task, didReceive: response) { _ in }
+
+        let oversizedChunk = Data(repeating: UInt8(ascii: "a"), count: RedirectRefusingDelegate.maxRawBodyBytes + 16)
+        delegate.urlSession(session, dataTask: task, didReceive: oversizedChunk)
+
+        var receivedBytes = 0
+        var caughtFailure: TranslationFailure?
+        do {
+            for try await event in events {
+                if case .bytes(let chunk) = event {
+                    receivedBytes += chunk.count
+                }
+            }
+        } catch let failure as TranslationFailure {
+            caughtFailure = failure
+        }
+
+        #expect(receivedBytes == RedirectRefusingDelegate.maxRawBodyBytes)
+        #expect(caughtFailure == .truncated)
+    }
 }

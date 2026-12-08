@@ -40,7 +40,10 @@ struct TranslationEventDecoder {
         if !line.isEmpty { try finishLine() }
         if !payload.isEmpty { try dispatch() }
         if truncated { try complete() }
-        guard done else { throw sawEvent ? TranslationFailure.streamInterrupted : .invalidResponse }
+        if !done {
+            thinking.flushPendingText(emit: emit)
+            throw sawEvent ? TranslationFailure.streamInterrupted : .invalidResponse
+        }
     }
 
     private mutating func finishLine() throws {
@@ -66,7 +69,7 @@ struct TranslationEventDecoder {
         try Task.checkCancellation()
         sawEvent = true
         defer { payload.removeAll(keepingCapacity: true) }
-        if !anthropic, payload.elementsEqual("[DONE]".utf8) {
+        if !anthropic, Self.matchesTrimmedDone(payload) {
             try complete()
             return
         }
@@ -132,6 +135,21 @@ struct TranslationEventDecoder {
         guard thinking.hasVisibleText else { throw TranslationFailure.invalidResponse }
         done = true
     }
+
+    private static func matchesTrimmedDone(_ data: Data) -> Bool {
+        var start = data.startIndex
+        var end = data.endIndex
+        while start < end, data[start] == 0x20 || data[start] == 0x09 { start = data.index(after: start) }
+        while end > start {
+            let prev = data.index(before: end)
+            if data[prev] == 0x20 || data[prev] == 0x09 {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return data[start..<end].elementsEqual("[DONE]".utf8)
+    }
 }
 
 /// Only a possible delimiter suffix is held between deltas, never a whole reasoning block.
@@ -182,6 +200,14 @@ private struct InlineThinkingFilter {
     }
 
     mutating func finish(emit: (TranslationStreamEvent) -> Void) {
+        output(pending[...], emit: emit)
+        pending = ""
+    }
+
+    /// Flushes a partial opening-tag prefix held in `pending` on premature EOF
+    /// without leaking buffered reasoning content when inside a `<think>` block.
+    mutating func flushPendingText(emit: (TranslationStreamEvent) -> Void) {
+        guard !inside, !pending.isEmpty else { return }
         output(pending[...], emit: emit)
         pending = ""
     }

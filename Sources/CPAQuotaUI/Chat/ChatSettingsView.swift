@@ -486,7 +486,21 @@ struct ChatSettingsView: View {
         let prefs = savedTranslationPreferences ?? .default
         let summary = "\(prefs.source.displayName) → \(prefs.target.displayName) · \(prefs.style.shortName)"
         guard let modelID = prefs.selectedModelID else { return summary }
-        return summary + " · 模型：\(modelID)"
+        let currentServerID = chat.server?.identifier
+        let currentBaseModelID = chat.resolvedTranslationModel?.id ?? session?.systemTranslationReadiness.syncedModelID
+        let isOverrideStale: Bool = {
+            if let currentServerID, prefs.selectedModelServerID != currentServerID {
+                return true
+            }
+            if let currentBaseModelID, prefs.baseConfigModelID != currentBaseModelID {
+                return true
+            }
+            if !chat.models.isEmpty, !chat.models.contains(where: { $0.id == modelID }) {
+                return true
+            }
+            return false
+        }()
+        return summary + (isOverrideStale ? " · 模型：\(modelID)（已失效）" : " · 模型：\(modelID)")
     }
 
     private var hasCustomTranslationPreferences: Bool {
@@ -804,8 +818,8 @@ struct ChatTextEditorView: View {
 }
 
 /// Primary sandbox CTA: Liquid Glass on iOS 26 / macOS 26, a capsule
-/// bordered-prominent button before that. Dark ink is the readable pairing on
-/// the terracotta fill in both appearances.
+/// bordered-prominent button before that. White ink pairs with the
+/// terracotta fill in both appearances.
 private struct SandboxProminentButtonModifier: ViewModifier {
     @Environment(\.brandPalette) private var palette
 
@@ -851,7 +865,6 @@ private struct SandboxSecondaryButtonModifier: ViewModifier {
 /// pipeline, shared configuration store, and saved preferences used by the iOS extension.
 private struct InAppTranslationSandboxSheet: View {
     private static let sampleText = "Good design is as little design as possible."
-    private static let resultTopAnchor = "sandbox.translation.result.top"
     private static let resultBottomAnchor = "sandbox.translation.result.bottom"
     private static let autoScrollThreshold = 220
 
@@ -1181,7 +1194,11 @@ private struct InAppTranslationSandboxSheet: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Button {
-                        controller.clearActiveDirectiveAndRetranslate()
+                        if case .idle = controller.phase {
+                            controller.clearDraftDirective()
+                        } else {
+                            controller.clearActiveDirectiveAndRetranslate()
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
@@ -1190,7 +1207,7 @@ private struct InAppTranslationSandboxSheet: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("清除指令并重新试翻")
+                    .accessibilityLabel(controller.phase == .idle ? "清除草稿指令" : "清除指令并重新试翻")
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 3)
@@ -1263,11 +1280,7 @@ private struct InAppTranslationSandboxSheet: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
-                            Color.clear
-                                .frame(height: 1)
-                                .id(Self.resultTopAnchor)
-
-                            if !controller.currentResultText.isEmpty {
+                            if controller.canCopy {
                                 Text(controller.currentResultText)
                                     .font(.body)
                                     .lineSpacing(4)
@@ -1571,7 +1584,9 @@ private struct InAppTranslationSandboxSheet: View {
         case .streamInterrupted:
             return "传输中断，已保留已生成的内容。请重试。"
         case .truncated:
-            return "译文因长度或内容策略提前截断，已保留部分译文，请重试或分段试翻。"
+            return controller.canCopy
+                ? "译文因长度或内容策略提前截断，已保留部分译文，请重试或分段试翻。"
+                : "译文因长度或内容策略提前截断，未生成可复制内容，请重试或分段试翻。"
         case .invalidResponse:
             return "模型未返回有效译文，请重试或切换其他翻译模型。"
         case .cancelled:

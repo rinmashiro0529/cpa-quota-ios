@@ -24,7 +24,15 @@ public struct URLSessionTranslationEngine: TranslationEngine {
         }
     }
 
-    private enum Wire: Hashable { case openAI(reasoningHint: Bool), anthropic }
+    private enum Wire: Hashable {
+        case openAI(reasoningHint: Bool)
+        case anthropic(maxTokens: Int)
+
+        var isAnthropic: Bool {
+            if case .anthropic = self { return true }
+            return false
+        }
+    }
 
     /// Only non-2xx response headers can lead here. A 2xx SSE/decode/network
     /// failure is never replayed, even if no visible output reached the UI.
@@ -40,11 +48,42 @@ public struct URLSessionTranslationEngine: TranslationEngine {
         var requiresMessages: Bool {
             return detail.contains("/messages") || detail.contains("messages endpoint")
         }
+
+        func maxTokensFallback(current: Int) -> Int? {
+            guard detail.contains("max_tokens"), current > 256 else { return nil }
+            let patterns = [
+                #"max_tokens[^0-9]*\d+\s*>\s*(\d+)"#,
+                #"maximum(?:\s+allowed)?(?:\s+is|\s+of)?\s*[:=]?\s*(\d+)"#,
+                #"at most\s+(\d+)"#,
+                #"<=?\s*(\d+)"#,
+                #"limit(?:\s+of|\s+is)?\s*[:=]?\s*(\d+)"#
+            ]
+            for pattern in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: detail, range: NSRange(detail.startIndex..., in: detail)),
+                      match.numberOfRanges >= 2,
+                      let range = Range(match.range(at: 1), in: detail),
+                      let limit = Int(detail[range]),
+                      limit >= 256, limit < current else {
+                    continue
+                }
+                return limit
+            }
+            let ceilingMarkers = [
+                "exceed", "too large", "too high", "maximum", "at most",
+                "greater than", "must be less", "cannot be greater"
+            ]
+            guard ceilingMarkers.contains(where: { detail.contains($0) }) else { return nil }
+            if current > 8_192 { return 8_192 }
+            if current > 4_096 { return 4_096 }
+            return nil
+        }
     }
 
     private func run(_ request: TranslationRequest,
                      into output: AsyncThrowingStream<TranslationStreamEvent, any Error>.Continuation) async throws {
-        var wire: Wire = isClaude(request) ? .anthropic : .openAI(reasoningHint: true)
+        let defaultMaxTokens = defaultAnthropicMaxTokens(for: request.modelID)
+        var wire: Wire = isClaude(request) ? .anthropic(maxTokens: defaultMaxTokens) : .openAI(reasoningHint: true)
         var attempted: Set<Wire> = []
         while true {
             try Task.checkCancellation()
@@ -59,10 +98,15 @@ public struct URLSessionTranslationEngine: TranslationEngine {
                 case .anthropic where [404, 405, 501].contains(rejection.status)
                     || (validation && rejection.rejectsMessagesEndpoint):
                     next = .openAI(reasoningHint: false)
+                case .anthropic(let currentMax) where validation:
+                    guard let fallbackMax = rejection.maxTokensFallback(current: currentMax) else {
+                        throw TranslationFailure.http(rejection.status)
+                    }
+                    next = .anthropic(maxTokens: fallbackMax)
                 case .openAI(reasoningHint: true) where validation:
                     next = .openAI(reasoningHint: false)
                 case .openAI(reasoningHint: false) where validation && rejection.requiresMessages:
-                    next = .anthropic
+                    next = .anthropic(maxTokens: defaultMaxTokens)
                 default:
                     throw TranslationFailure.http(rejection.status)
                 }
@@ -80,8 +124,22 @@ public struct URLSessionTranslationEngine: TranslationEngine {
             || leaf == "claude" || leaf.hasPrefix("claude-") || leaf.hasPrefix("claude_")
     }
 
+    private func defaultAnthropicMaxTokens(for modelID: String) -> Int {
+        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let leaf = String(id.split(separator: "/").last ?? Substring(id))
+        if leaf.contains("claude-3-5") || leaf.contains("claude-3.5") || leaf.contains("claude_3_5") {
+            return 8_192
+        }
+        let isClaude3 = leaf.contains("claude-3-") || leaf.contains("claude-3.") || leaf.contains("claude_3_")
+        let isClaude37 = leaf.contains("3-7") || leaf.contains("3.7") || leaf.contains("3_7")
+        if isClaude3 && !isClaude37 {
+            return 4_096
+        }
+        return 16_384
+    }
+
     private func makeRequest(_ input: TranslationRequest, wire: Wire) throws -> URLRequest {
-        let path = wire == .anthropic ? "messages" : "chat/completions"
+        let path = wire.isAnthropic ? "messages" : "chat/completions"
         var request = URLRequest(url: input.baseURL.appendingPathComponent(path), timeoutInterval: 45)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -93,12 +151,12 @@ public struct URLSessionTranslationEngine: TranslationEngine {
             request.setValue("Bearer " + input.apiKey.exposedValue, forHTTPHeaderField: "Authorization")
             body["messages"] = [["role": "system", "content": input.instructions], user]
             if hint { body["reasoning_effort"] = "none" }
-        case .anthropic:
+        case .anthropic(let maxTokens):
             request.setValue(input.apiKey.exposedValue, forHTTPHeaderField: "x-api-key")
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             body["system"] = input.instructions
             body["messages"] = [user]
-            body["max_tokens"] = 16_384
+            body["max_tokens"] = maxTokens
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
@@ -108,7 +166,7 @@ public struct URLSessionTranslationEngine: TranslationEngine {
                       into output: AsyncThrowingStream<TranslationStreamEvent, any Error>.Continuation) async throws {
         let exchange = transport.open(request)
         defer { exchange.cancel() }
-        var decoder = TranslationEventDecoder(anthropic: wire == .anthropic) { output.yield($0) }
+        var decoder = TranslationEventDecoder(anthropic: wire.isAnthropic) { output.yield($0) }
         var status: Int?
         var errorBody = Data()
         let detailLimit = 8192
@@ -128,16 +186,16 @@ public struct URLSessionTranslationEngine: TranslationEngine {
                 }
             case .bytes(let data):
                 guard let status else { throw TranslationFailure.invalidResponse }
-                guard data.count <= remainingBytes else {
-                    // Retain complete events inside the budget; the oversized chunk is never a successful response.
-                    if (200..<300).contains(status) { try? decoder.consume(data.prefix(remainingBytes)) }
-                    try Task.checkCancellation()
-                    throw TranslationFailure.truncated
-                }
-                remainingBytes -= data.count
                 if status == 400 || status == 422 {
                     errorBody.append(contentsOf: data.prefix(detailLimit - errorBody.count))
                 } else {
+                    guard data.count <= remainingBytes else {
+                        // Retain complete events inside the budget; the oversized chunk is never a successful response.
+                        if (200..<300).contains(status) { try? decoder.consume(data.prefix(remainingBytes)) }
+                        try Task.checkCancellation()
+                        throw TranslationFailure.truncated
+                    }
+                    remainingBytes -= data.count
                     try decoder.consume(data)
                     if decoder.done { return }
                 }

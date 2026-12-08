@@ -49,8 +49,15 @@ struct URLSessionTranslationTransport: TranslationTransport {
     }
 }
 
-final class RedirectRefusingDelegate: NSObject, URLSessionDataDelegate {
+final class RedirectRefusingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let maxRawBodyBytes = 2_097_152
+    static let maxErrorBodyBytes = 8_192
+
     private let continuation: AsyncThrowingStream<TranslationHTTPEvent, any Error>.Continuation
+    private let lock = NSLock()
+    private var statusCode: Int?
+    private var receivedBytes = 0
+    private var isFinished = false
 
     init(_ continuation: AsyncThrowingStream<TranslationHTTPEvent, any Error>.Continuation) {
         self.continuation = continuation
@@ -65,7 +72,23 @@ final class RedirectRefusingDelegate: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else {
-            continuation.finish(throwing: TranslationFailure.invalidResponse)
+            let shouldFinish = lock.withLock { () -> Bool in
+                guard !isFinished else { return false }
+                isFinished = true
+                return true
+            }
+            if shouldFinish {
+                continuation.finish(throwing: TranslationFailure.invalidResponse)
+            }
+            completionHandler(.cancel)
+            return
+        }
+        let shouldYield = lock.withLock { () -> Bool in
+            guard !isFinished else { return false }
+            statusCode = http.statusCode
+            return true
+        }
+        guard shouldYield else {
             completionHandler(.cancel)
             return
         }
@@ -75,10 +98,60 @@ final class RedirectRefusingDelegate: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        continuation.yield(.bytes(data))
+        enum Action {
+            case ignore
+            case yield(Data)
+            case yieldAndFinishErrorBody(Data)
+            case yieldAndTruncate(Data?)
+        }
+
+        let action = lock.withLock { () -> Action in
+            guard !isFinished else { return .ignore }
+            if statusCode == 400 || statusCode == 422 {
+                let remaining = max(0, Self.maxErrorBodyBytes - receivedBytes)
+                let slice = Data(data.prefix(remaining))
+                receivedBytes += slice.count
+                if receivedBytes >= Self.maxErrorBodyBytes {
+                    isFinished = true
+                    return .yieldAndFinishErrorBody(slice)
+                }
+                return slice.isEmpty ? .ignore : .yield(slice)
+            }
+            let remaining = Self.maxRawBodyBytes - receivedBytes
+            if data.count > remaining {
+                isFinished = true
+                let prefix = remaining > 0 ? Data(data.prefix(remaining)) : nil
+                receivedBytes = Self.maxRawBodyBytes
+                return .yieldAndTruncate(prefix)
+            }
+            receivedBytes += data.count
+            return .yield(data)
+        }
+
+        switch action {
+        case .ignore:
+            break
+        case .yield(let chunk):
+            continuation.yield(.bytes(chunk))
+        case .yieldAndFinishErrorBody(let chunk):
+            if !chunk.isEmpty { continuation.yield(.bytes(chunk)) }
+            dataTask.cancel()
+            continuation.finish()
+        case .yieldAndTruncate(let prefix):
+            if let prefix, !prefix.isEmpty { continuation.yield(.bytes(prefix)) }
+            dataTask.cancel()
+            continuation.finish(throwing: TranslationFailure.truncated)
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        continuation.finish(throwing: error)
+        let shouldFinish = lock.withLock { () -> Bool in
+            guard !isFinished else { return false }
+            isFinished = true
+            return true
+        }
+        if shouldFinish {
+            continuation.finish(throwing: error)
+        }
     }
 }

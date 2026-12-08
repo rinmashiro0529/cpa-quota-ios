@@ -46,11 +46,18 @@ public final class TranslationSessionController {
         effectiveParsedInput
     }
 
-    /// Standalone manual drafts parse inline directives. An edit of a system
+    /// Standalone manual drafts parse inline directives unless a cleared
+    /// directive just exposed a literal code comment. An edit of a system
     /// selection only does so when the user changes the trailing directive.
     public var parsedEditedDraft: ParsedTranslationInput {
         let parsed = TranslationInputParser.parse(sourceText)
-        if isEditingInput, !shouldParseEditedDirective(parsed) {
+        if isEditingInput {
+            if !shouldParseEditedDirective(parsed) {
+                return ParsedTranslationInput(sourceText: sourceText, customDirective: nil)
+            }
+            return parsed
+        }
+        if literalSourceAfterDirectiveClear == sourceText {
             return ParsedTranslationInput(sourceText: sourceText, customDirective: nil)
         }
         return parsed
@@ -137,7 +144,9 @@ public final class TranslationSessionController {
 
     private func shouldParseEditedDirective(_ parsed: ParsedTranslationInput) -> Bool {
         if usesManualDirectiveParsing { return true }
-        guard let editSnapshot, let directive = parsed.customDirective else { return false }
+        guard let editSnapshot,
+              parsed.hasSendableSource,
+              let directive = parsed.customDirective else { return false }
         let original = editSnapshot.sourceText
         guard directive != TranslationInputParser.parse(original).customDirective else { return false }
         // Deleting subsequent lines merely exposes their preceding comment.
@@ -173,6 +182,7 @@ public final class TranslationSessionController {
         customInstruction: String,
         usesManualDirectiveParsing: Bool
     )?
+    @ObservationIgnored private var literalSourceAfterDirectiveClear: String?
 
     public init(
         configStore: any TranslationSharedConfigurationStore = SharedTranslationConfigurationStore(),
@@ -213,6 +223,7 @@ public final class TranslationSessionController {
         customInstruction = ""
         usesManualDirectiveParsing = allowsInlineDirectives
         editSnapshot = nil
+        literalSourceAfterDirectiveClear = nil
         isEditingInput = false
         isThinkingOnly = false
 
@@ -281,6 +292,7 @@ public final class TranslationSessionController {
     /// Opens edit mode and snapshots the values that Cancel must restore. An
     /// in-flight translation is intentionally allowed to continue.
     public func beginEditing() {
+        literalSourceAfterDirectiveClear = nil
         if editSnapshot == nil {
             editSnapshot = (
                 sourceText: sourceText,
@@ -304,35 +316,60 @@ public final class TranslationSessionController {
     /// Editing the source before an existing code comment must not promote the comment to an instruction.
     public func applyEditsAndTranslate() {
         usesManualDirectiveParsing = shouldParseEditedDirective(TranslationInputParser.parse(sourceText))
+        literalSourceAfterDirectiveClear = nil
         editSnapshot = nil
         isEditingInput = false
         submitCurrentTranslation()
     }
 
     /// Submits a manually composed draft, such as the in-app translation
-    /// sandbox. Manual drafts always use inline `//` directive parsing.
+    /// sandbox. Manual drafts use inline `//` directive parsing unless a prior
+    /// directive clear explicitly protected the unchanged source as literal text.
     public func submitManualDraft() {
-        usesManualDirectiveParsing = true
+        let keepLiteral = literalSourceAfterDirectiveClear == sourceText
+        literalSourceAfterDirectiveClear = nil
+        usesManualDirectiveParsing = !keepLiteral
         editSnapshot = nil
         isEditingInput = false
         submitCurrentTranslation()
     }
 
+    /// Clears the active custom requirement from the draft without starting a
+    /// network request (for example before an in-app sandbox has been submitted).
+    public func clearDraftDirective() {
+        stripDirectiveFromDraft()
+    }
+
     /// Clears the active custom requirement. In manual mode this also removes
     /// a trailing inline `//` directive from the draft before retranslating.
     public func clearActiveDirectiveAndRetranslate() {
-        customInstruction = ""
-        if usesManualDirectiveParsing {
-            let remaining = TranslationInputParser.parse(sourceText).sourceText
-            sourceText = remaining
-            // Removing a directive can expose a code comment. Do not parse that source a second time.
-            if TranslationInputParser.parse(remaining).sourceText != remaining {
-                usesManualDirectiveParsing = false
-            }
-        }
+        stripDirectiveFromDraft()
         if hasSendableSource {
             submitCurrentTranslation()
         }
+    }
+
+    private func stripDirectiveFromDraft() {
+        customInstruction = ""
+        let shouldStrip = usesManualDirectiveParsing
+            || (literalSourceAfterDirectiveClear != nil && literalSourceAfterDirectiveClear != sourceText)
+        if shouldStrip {
+            let parsed = TranslationInputParser.parse(sourceText)
+            if parsed.customDirective != nil {
+                let remaining = parsed.sourceText
+                sourceText = remaining
+                // Removing a directive can expose a code comment. Do not parse that source a second time.
+                if TranslationInputParser.parse(remaining).sourceText != remaining {
+                    usesManualDirectiveParsing = false
+                    literalSourceAfterDirectiveClear = remaining
+                } else {
+                    usesManualDirectiveParsing = true
+                    literalSourceAfterDirectiveClear = nil
+                }
+                return
+            }
+        }
+        literalSourceAfterDirectiveClear = nil
     }
 
     /// Legacy focus-driven editing hook: closes edit mode while keeping edits.
@@ -626,12 +663,18 @@ private final class TranslationStreamBuffer: @unchecked Sendable {
                     while end.samePosition(in: delta.unicodeScalars) == nil {
                         bytes.formIndex(before: &end)
                     }
-                    text.unicodeScalars.append(contentsOf: delta.unicodeScalars[..<end])
+                    let appended = delta.unicodeScalars[..<end]
+                    text.unicodeScalars.append(contentsOf: appended)
+                    if !visible, text.contains(where: { !$0.isWhitespace }) {
+                        visible = true
+                        thinking = false
+                    }
                     return .overflow
                 }
                 remainingBytes -= count
                 text += delta
-                if !visible, delta.contains(where: { !$0.isWhitespace }) {
+                if !visible {
+                    guard delta.contains(where: { !$0.isWhitespace }) else { return nil }
                     visible = true
                     thinking = false
                     pending = true
@@ -647,7 +690,7 @@ private final class TranslationStreamBuffer: @unchecked Sendable {
     func snapshot() -> (text: String, thinking: Bool) {
         lock.withLock {
             pending = false
-            return (text, thinking)
+            return (visible ? text : "", thinking)
         }
     }
 }

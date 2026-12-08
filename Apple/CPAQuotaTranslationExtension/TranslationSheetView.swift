@@ -15,18 +15,18 @@ import AVFAudio
 /// Non-isolated Objective-C delegate bridge so `AVSpeechSynthesizerDelegate`
 /// callbacks satisfy Swift 6 strict concurrency without `@preconcurrency` hacks.
 private final class TranslationSpeechDelegateProxy: NSObject, AVSpeechSynthesizerDelegate {
-    private let onDidEnd: @Sendable () -> Void
+    private let onDidEnd: @Sendable (ObjectIdentifier) -> Void
 
-    init(onDidEnd: @escaping @Sendable () -> Void) {
+    init(onDidEnd: @escaping @Sendable (ObjectIdentifier) -> Void) {
         self.onDidEnd = onDidEnd
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        onDidEnd()
+        onDidEnd(ObjectIdentifier(utterance))
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        onDidEnd()
+        onDidEnd(ObjectIdentifier(utterance))
     }
 }
 
@@ -38,6 +38,7 @@ private final class TranslationSpeechController {
     /// the AVFAudio / speech-synthesis XPC daemon, which must not happen at launch.
     @ObservationIgnored private var synthesizer: AVSpeechSynthesizer?
     @ObservationIgnored private var delegateProxy: TranslationSpeechDelegateProxy?
+    @ObservationIgnored private var activeUtteranceID: ObjectIdentifier?
 
     func toggle(text: String, localeIdentifier: String) {
         if isSpeaking {
@@ -53,20 +54,23 @@ private final class TranslationSpeechController {
         let utterance = AVSpeechUtterance(string: trimmed)
         utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
             ?? AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
+        activeUtteranceID = ObjectIdentifier(utterance)
         isSpeaking = true
         synthesizer.speak(utterance)
     }
 
     func stop() {
+        activeUtteranceID = nil
         synthesizer?.stopSpeaking(at: .immediate)
         isSpeaking = false
     }
 
     private func makeSynthesizer() -> AVSpeechSynthesizer {
         let synthesizer = AVSpeechSynthesizer()
-        let proxy = TranslationSpeechDelegateProxy { [weak self] in
+        let proxy = TranslationSpeechDelegateProxy { [weak self] endedID in
             Task { @MainActor in
-                guard let self, self.synthesizer?.isSpeaking != true else { return }
+                guard let self, self.activeUtteranceID == endedID else { return }
+                self.activeUtteranceID = nil
                 self.isSpeaking = false
             }
         }
@@ -137,7 +141,6 @@ private struct TranslationSecondaryButtonModifier: ViewModifier {
 
 @available(iOS 18.4, *)
 struct TranslationSheetView: View {
-    private static let resultTopAnchor = "translation.result.top"
     private static let resultBottomAnchor = "translation.result.bottom"
     private static let autoScrollThreshold = 220
     /// Roughly three body lines, so the card does not resize as the first tokens arrive.
@@ -220,7 +223,11 @@ struct TranslationSheetView: View {
             openURLFallbackVisible = false
             let text = initialInputText
             if text == hydratedInputText {
-                await controller.startHydratedTranslation()
+                if case .stopped(let partial) = controller.phase, partial.isEmpty {
+                    await controller.loadAndStart(initialText: text)
+                } else {
+                    await controller.startHydratedTranslation()
+                }
             } else {
                 hydratedInputText = text
                 await controller.loadAndStart(initialText: text)
@@ -490,10 +497,6 @@ struct TranslationSheetView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    Color.clear
-                        .frame(height: 1)
-                        .id(Self.resultTopAnchor)
-
                     readOnlyCard
 
                     Color.clear
@@ -653,7 +656,7 @@ struct TranslationSheetView: View {
 
     private var readOnlyTranslationBody: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !controller.currentResultText.isEmpty {
+            if controller.canCopy {
                 Text(controller.currentResultText)
                     .font(.body)
                     .lineSpacing(4)
@@ -1194,7 +1197,9 @@ struct TranslationSheetView: View {
         case .streamInterrupted:
             return "传输中断，已保留已生成的内容。请点按重试。"
         case .truncated:
-            return "译文因长度或内容策略提前截断，可复制部分译文，不支持直接替换原文，请重试或分段翻译。"
+            return controller.canCopy
+                ? "译文因长度或内容策略提前截断，可复制部分译文，不支持直接替换原文，请重试或分段翻译。"
+                : "译文因长度或内容策略提前截断，未生成可复制内容，请重试或分段翻译。"
         case .invalidResponse:
             return "模型未返回有效译文，请重试或切换其他翻译模型。"
         case .cancelled:
